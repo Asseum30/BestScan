@@ -13,21 +13,26 @@ on:
         default: false
         type: boolean
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      apk_name: ${{ steps.meta.outputs.apk_name }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -36,8 +41,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Unit Tests and Lint
-        run: ./gradlew testDebugUnitTest lintDebug --no-daemon
+      - name: Run Unit Tests, Lint, and Instrumentation Test Compile
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebugAndroidTest --no-daemon
 
       - name: Decode PKCS12 Release Keystore
         env:
@@ -52,7 +57,7 @@ jobs:
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.p12"
 
-      - name: Build Signed Release APK
+      - name: Build Signed Release APK (R8 + Resource Shrinking)
         env:
           KEYSTORE_FILE: ${{ runner.temp }}/release-keystore.p12
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -68,32 +73,43 @@ jobs:
         id: meta
         run: |
           VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          APK_SRC="app/build/outputs/apk/release/app-release.apk"
           APK_OUT="BestScan-v${VERSION}.apk"
-          cp "$APK_SRC" "$APK_OUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_OUT" >> "$GITHUB_OUTPUT"
+          cp "app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose "$APK_OUT"
 
       - name: Upload Signed Release APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: BestScan-v${{ steps.meta.outputs.version }}-release-apk
-          path: BestScan-v${{ steps.meta.outputs.version }}.apk
+          path: ${{ steps.meta.outputs.apk_name }}
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Signed Release APK Artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: BestScan-v${{ needs.build.outputs.version }}-release-apk
 
       - name: Publish Direct Download Release (explicit confirmation only)
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: v${{ steps.meta.outputs.version }}
-          name: "BestScan v${{ steps.meta.outputs.version }} (Signed Release APK)"
+          tag_name: v${{ needs.build.outputs.version }}
+          name: "BestScan v${{ needs.build.outputs.version }} (Signed Release APK)"
           body: |
-            ## BestScan v${{ steps.meta.outputs.version }} — Signed Release APK
+            ## BestScan v${{ needs.build.outputs.version }} — Signed Release APK
 
             > **Important Upgrade Notice / تنبيه مهم قبل التحديث:**
-            > If you previously installed `v1.0.0` (which was signed with a temporary debug key), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
+            > If you previously installed `v1.0.0` (which was signed with an ephemeral debug key), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
             > **Please export/back up all your scanned documents first** (Share PDF / Save to Downloads) before uninstalling `v1.0.0`. All future updates after this release will install smoothly in place without uninstalling.
             >
             > **تنبيه لمستخدمي الإصدار `v1.0.0`:** لأن الإصدار الأول كان موقّعاً بمفتاح تطوير مؤقت، يتطلب التحديث لهذا الإصدار الموقّع رسمياً **حذف النسخة القديمة وتثبيت هذه النسخة لمرة واحدة فقط**. **يُرجى تصدير/حفظ مستنداتك المهمة أولاً** (مشاركة PDF أو حفظ في التنزيلات) قبل حذف `v1.0.0`؛ وبعد ذلك ستُثبّت جميع التحديثات المستقبلية فوقها مباشرة بدون حذف.
-          files: BestScan-v${{ steps.meta.outputs.version }}.apk
+          files: ${{ needs.build.outputs.apk_name }}
           make_latest: true
