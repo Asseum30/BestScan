@@ -169,7 +169,8 @@ class DocumentRepository(private val context: Context) {
         pdfFile: File,
         pageCount: Int,
         scanMode: String,
-        folderId: String? = null
+        folderId: String? = null,
+        pinHash: String? = null
     ): ScannedDocument {
         val id = UUID.randomUUID().toString()
         val thumbFile = File(docsDir, "thumb_$id.jpg")
@@ -185,7 +186,8 @@ class DocumentRepository(private val context: Context) {
             createdAt = System.currentTimeMillis(),
             scanMode = scanMode,
             fileSizeBytes = pdfFile.length(),
-            folderId = folderId
+            folderId = folderId,
+            pinHash = pinHash
         )
 
         val existing = loadDocuments().toMutableList()
@@ -298,7 +300,14 @@ class DocumentRepository(private val context: Context) {
         val pdfFile = File(docsDir, "BestScan_Signed_$ts.pdf")
         val count = PdfTools.applySignatureToPdf(File(sourceDoc.pdfPath), signatureBitmap, targetPageIndex, pdfFile)
         if (count == 0) return@withContext null
-        insertDocument("${sourceDoc.name} (Signed)", pdfFile, count, "Signed", sourceDoc.folderId)
+        insertDocument(
+            name = "${sourceDoc.name} (Signed)",
+            pdfFile = pdfFile,
+            pageCount = count,
+            scanMode = "Signed",
+            folderId = sourceDoc.folderId,
+            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+        )
     }
 
     suspend fun saveWatermarkedDocument(
@@ -309,7 +318,14 @@ class DocumentRepository(private val context: Context) {
         val pdfFile = File(docsDir, "BestScan_WM_$ts.pdf")
         val count = PdfTools.applyWatermarkToPdf(File(sourceDoc.pdfPath), watermarkText, pdfFile)
         if (count == 0) return@withContext null
-        insertDocument("${sourceDoc.name} (WM)", pdfFile, count, "Watermark", sourceDoc.folderId)
+        insertDocument(
+            name = "${sourceDoc.name} (WM)",
+            pdfFile = pdfFile,
+            pageCount = count,
+            scanMode = "Watermark",
+            folderId = sourceDoc.folderId,
+            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+        )
     }
 
     suspend fun saveEditedPagesDocument(
@@ -323,7 +339,14 @@ class DocumentRepository(private val context: Context) {
         if (count == 0) return@withContext null
 
         if (asNewCopy) {
-            insertDocument("${sourceDoc.name} (Extracted)", newPdf, count, "Extracted", sourceDoc.folderId)
+            insertDocument(
+                name = "${sourceDoc.name} (Extracted)",
+                pdfFile = newPdf,
+                pageCount = count,
+                scanMode = "Extracted",
+                folderId = sourceDoc.folderId,
+                pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+            )
         } else {
             File(sourceDoc.pdfPath).delete()
             val thumbFile = sourceDoc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${sourceDoc.id}.jpg")
@@ -349,7 +372,13 @@ class DocumentRepository(private val context: Context) {
         val pdfFile = File(docsDir, "BestScan_Merged_$ts.pdf")
         val totalPages = PdfTools.mergePdfFiles(docsToMerge.map { File(it.pdfPath) }, pdfFile)
         if (totalPages == 0) return@withContext null
-        insertDocument(mergedName.ifBlank { "Merged $ts" }, pdfFile, totalPages, "Merged")
+        insertDocument(
+            name = mergedName.ifBlank { "Merged $ts" },
+            pdfFile = pdfFile,
+            pageCount = totalPages,
+            scanMode = "Merged",
+            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(docsToMerge)
+        )
     }
 
     suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
