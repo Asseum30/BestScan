@@ -41,6 +41,7 @@ class DocumentRepository(private val context: Context) {
         try {
             val array = JSONArray(metadataFile.readText())
             val result = mutableListOf<ScannedDocument>()
+            var migratedLegacyPin = false
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
                 val pdfPath = obj.getString("pdfPath")
@@ -51,6 +52,16 @@ class DocumentRepository(private val context: Context) {
                         for (t in 0 until tagsArray.length()) {
                             tags.add(tagsArray.getString(t))
                         }
+                    }
+                    val storedHash = obj.optString("pinHash", "").ifEmpty { null }
+                    val legacyPlainPin = obj.optString("pinCode", "").ifEmpty { null }
+                    val effectiveHash = when {
+                        storedHash != null -> storedHash
+                        legacyPlainPin != null -> {
+                            migratedLegacyPin = true
+                            com.bestscan.app.util.PinManager.migrateIfNeeded(legacyPlainPin)
+                        }
+                        else -> null
                     }
                     result.add(
                         ScannedDocument(
@@ -64,12 +75,16 @@ class DocumentRepository(private val context: Context) {
                             fileSizeBytes = File(pdfPath).length(),
                             folderId = obj.optString("folderId", "").ifEmpty { null },
                             tags = tags,
-                            pinCode = obj.optString("pinCode", "").ifEmpty { null }
+                            pinHash = effectiveHash
                         )
                     )
                 }
             }
-            result.sortedByDescending { it.createdAt }
+            val sorted = result.sortedByDescending { it.createdAt }
+            if (migratedLegacyPin) {
+                saveMetadata(sorted)
+            }
+            sorted
         } catch (e: Exception) {
             emptyList()
         }
@@ -88,7 +103,7 @@ class DocumentRepository(private val context: Context) {
                 put("scanMode", doc.scanMode)
                 put("fileSizeBytes", doc.fileSizeBytes)
                 put("folderId", doc.folderId ?: "")
-                put("pinCode", doc.pinCode ?: "")
+                put("pinHash", doc.pinHash ?: "")
                 put("tags", JSONArray(doc.tags))
             }
             array.put(obj)
@@ -358,9 +373,12 @@ class DocumentRepository(private val context: Context) {
             updated
         }
 
-    suspend fun updateDocumentPin(id: String, pinCode: String?): List<ScannedDocument> =
+    suspend fun updateDocumentPin(id: String, rawPin: String?): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val updated = loadDocuments().map { if (it.id == id) it.copy(pinCode = pinCode) else it }
+            val hashed = rawPin?.takeIf { it.isNotBlank() }?.let {
+                com.bestscan.app.util.PinManager.hashPin(it)
+            }
+            val updated = loadDocuments().map { if (it.id == id) it.copy(pinHash = hashed) else it }
             saveMetadata(updated)
             updated
         }

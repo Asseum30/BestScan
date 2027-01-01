@@ -440,8 +440,10 @@ fun PdfViewerScreen(
 
     if (showPinDialog) {
         PinDialog(
+            docId = document.id,
             isSettingNewPin = true,
-            isCurrentlyLocked = document.isLocked,
+            storedPinHash = document.pinHash,
+            documentName = document.name,
             onDismiss = { showPinDialog = false },
             onSuccess = { newPin ->
                 showPinDialog = false

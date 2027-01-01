@@ -15,10 +15,10 @@ data class ScannedDocument(
     val fileSizeBytes: Long = 0L,
     val folderId: String? = null,
     val tags: List<String> = emptyList(),
-    val pinCode: String? = null
+    val pinHash: String? = null
 ) {
     val isLocked: Boolean
-        get() = !pinCode.isNullOrBlank()
+        get() = !pinHash.isNullOrBlank()
 }
 
 data class DocumentFolder(

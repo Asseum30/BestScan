@@ -651,8 +651,10 @@ private fun BestScanApp(
     // PIN verification when opening a locked document
     lockedDocPrompt?.let { lockedDoc ->
         PinDialog(
+            docId = lockedDoc.id,
             isSettingNewPin = false,
-            expectedPin = lockedDoc.pinCode,
+            storedPinHash = lockedDoc.pinHash,
+            documentName = lockedDoc.name,
             onDismiss = { lockedDocPrompt = null },
             onSuccess = {
                 lockedDocPrompt = null
@@ -736,8 +738,10 @@ private fun BestScanApp(
 
     docForPinSetup?.let { doc ->
         PinDialog(
+            docId = doc.id,
             isSettingNewPin = true,
-            isCurrentlyLocked = doc.isLocked,
+            storedPinHash = doc.pinHash,
+            documentName = doc.name,
             onDismiss = { docForPinSetup = null },
             onSuccess = { newPin ->
                 docForPinSetup = null
