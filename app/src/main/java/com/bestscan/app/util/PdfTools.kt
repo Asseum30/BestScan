@@ -539,72 +539,146 @@ object PdfTools {
         return getPdfPageCount(outputPdf)
     }
 
+    private fun shareTempDir(context: Context): File =
+        File(context.cacheDir, "share_tmp").apply { if (!exists()) mkdirs() }
+
+    /**
+     * Deletes stale temporary shared/exported files under `cacheDir/share_tmp/`.
+     */
+    fun cleanupShareCache(context: Context, maxAgeMillis: Long = 12L * 60L * 60L * 1000L) {
+        val dir = File(context.cacheDir, "share_tmp")
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - maxAgeMillis
+        dir.listFiles()?.forEach { file ->
+            if (maxAgeMillis == 0L || file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun sanitizeFileName(raw: String, maxLen: Int = 40): String =
+        raw.replace("..", "_")
+            .replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_")
+            .trim()
+            .take(maxLen)
+            .ifBlank { "BestScan_Doc" }
+
+    private inline fun <T> withReadablePdf(context: Context, pdfFile: File, block: (File) -> T): T {
+        val (readable, isTemp) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
+        return try {
+            block(readable)
+        } finally {
+            if (isTemp) runCatching { readable.delete() }
+        }
+    }
+
     /**
      * Saves every page of a PDF to the phone's Gallery (Pictures/BestScan) one page at a time.
      */
     fun exportPdfToGalleryImages(context: Context, pdfFile: File, baseName: String): Int {
-        val cleanName = baseName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
+        val cleanName = sanitizeFileName(baseName, 40)
         var saved = 0
-        forEachRenderedPage(pdfFile, maxWidth = 1400) { idx, _, bmp ->
-            val fileName = "${cleanName}_p${idx + 1}_${System.currentTimeMillis()}.jpg"
-            if (saveBitmapToGallery(context, bmp, fileName)) saved++
+        withReadablePdf(context, pdfFile) { readable ->
+            forEachRenderedPage(readable, maxWidth = 1400) { idx, _, bmp ->
+                val fileName = "${cleanName}_p${idx + 1}_${java.util.UUID.randomUUID().toString().take(6)}.jpg"
+                if (saveBitmapToGallery(context, bmp, fileName)) saved++
+            }
         }
         return saved
     }
 
     /**
-     * Stitches pages vertically into a Long Image (JPEG) using two-pass streaming so only
-     * one source page bitmap is in memory at a time.
+     * Stitches pages vertically into one or more Long Image JPEGs without ever silently dropping pages.
+     * If total height exceeds [MAX_LONG_IMAGE_HEIGHT], splits cleanly into sequential parts.
      */
-    fun exportPdfToLongImage(context: Context, pdfFile: File, baseName: String, saveToGallery: Boolean = true): File? {
-        if (!pdfFile.exists()) return null
+    fun exportPdfToLongImages(
+        context: Context,
+        pdfFile: File,
+        baseName: String,
+        saveToGallery: Boolean = true
+    ): List<File> {
+        if (!pdfFile.exists()) return emptyList()
         val targetWidth = 1080
         val dividerHeight = 16
+        val maxPartHeight = 10_000
+        val cleanName = sanitizeFileName(baseName, 36)
 
-        // Pass 1: measure dimensions without allocating bitmaps
-        val pageSizes = mutableListOf<Pair<Int, Int>>()
-        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            PdfRenderer(fd).use { renderer ->
-                for (i in 0 until renderer.pageCount) {
-                    renderer.openPage(i).use { page ->
-                        val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
-                        val w = (page.width * scale).toInt().coerceAtLeast(1)
-                        val h = (page.height * scale).toInt().coerceAtLeast(1)
-                        pageSizes.add(w to h)
+        return withReadablePdf(context, pdfFile) { readable ->
+            // Pass 1: measure dimensions without allocating bitmaps
+            val pageSizes = mutableListOf<Pair<Int, Int>>()
+            ParcelFileDescriptor.open(readable, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    for (i in 0 until renderer.pageCount) {
+                        renderer.openPage(i).use { page ->
+                            val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+                            val w = (page.width * scale).toInt().coerceAtLeast(1)
+                            val h = (page.height * scale).toInt().coerceAtLeast(1)
+                            pageSizes.add(w to h)
+                        }
                     }
                 }
             }
-        }
-        if (pageSizes.isEmpty()) return null
+            if (pageSizes.isEmpty()) return@withReadablePdf emptyList()
 
-        val width = pageSizes.maxOf { it.first }
-        val totalHeight = pageSizes.sumOf { it.second } + dividerHeight * (pageSizes.size - 1).coerceAtLeast(0)
-        val safeHeight = totalHeight.coerceAtMost(14000)
-
-        val longBitmap = Bitmap.createBitmap(width, safeHeight, Bitmap.Config.ARGB_8888)
-        try {
-            val canvas = Canvas(longBitmap)
-            canvas.drawColor(Color.parseColor("#E2E8F0"))
-
-            var currentY = 0
-            forEachRenderedPage(pdfFile, maxWidth = targetWidth) { _, _, bmp ->
-                if (currentY < safeHeight) {
-                    canvas.drawBitmap(bmp, ((width - bmp.width) / 2f), currentY.toFloat(), null)
-                    currentY += bmp.height + dividerHeight
+            // Partition page indices into height-bounded chunks so zero pages are truncated
+            val chunks = mutableListOf<List<Int>>()
+            var currentChunk = mutableListOf<Int>()
+            var currentHeight = 0
+            pageSizes.forEachIndexed { idx, (_, h) ->
+                val needed = if (currentChunk.isEmpty()) h else h + dividerHeight
+                if (currentChunk.isNotEmpty() && currentHeight + needed > maxPartHeight) {
+                    chunks.add(currentChunk)
+                    currentChunk = mutableListOf(idx)
+                    currentHeight = h
+                } else {
+                    currentChunk.add(idx)
+                    currentHeight += needed
                 }
             }
+            if (currentChunk.isNotEmpty()) chunks.add(currentChunk)
 
-            val cleanName = baseName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
-            val cacheFile = File(context.cacheDir, "${cleanName}_long.jpg")
-            FileOutputStream(cacheFile).use { out ->
-                longBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            val outputFiles = mutableListOf<File>()
+            ParcelFileDescriptor.open(readable, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    chunks.forEachIndexed { partIdx, indices ->
+                        val partWidth = indices.maxOf { pageSizes[it].first }
+                        val partHeight = indices.sumOf { pageSizes[it].second } +
+                            dividerHeight * (indices.size - 1).coerceAtLeast(0)
+                        val safePartHeight = partHeight.coerceAtMost(14_000)
+
+                        val partBitmap = Bitmap.createBitmap(partWidth, safePartHeight, Bitmap.Config.ARGB_8888)
+                        try {
+                            val canvas = Canvas(partBitmap)
+                            canvas.drawColor(Color.parseColor("#E2E8F0"))
+                            var currentY = 0
+                            indices.forEach { pageIndex ->
+                                val bmp = renderSinglePage(renderer, pageIndex, targetWidth)
+                                try {
+                                    if (currentY < safePartHeight) {
+                                        canvas.drawBitmap(bmp, (partWidth - bmp.width) / 2f, currentY.toFloat(), null)
+                                        currentY += bmp.height + dividerHeight
+                                    }
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                            val suffix = if (chunks.size > 1) "_part${partIdx + 1}" else ""
+                            val uniqueTag = java.util.UUID.randomUUID().toString().take(6)
+                            val cacheFile = File(shareTempDir(context), "${cleanName}_long${suffix}_$uniqueTag.jpg")
+                            FileOutputStream(cacheFile).use { out ->
+                                partBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                            }
+                            if (saveToGallery) {
+                                saveBitmapToGallery(context, partBitmap, "${cleanName}_Long${suffix}_$uniqueTag.jpg")
+                            }
+                            outputFiles.add(cacheFile)
+                        } finally {
+                            partBitmap.recycle()
+                        }
+                    }
+                }
             }
-            if (saveToGallery) {
-                saveBitmapToGallery(context, longBitmap, "${cleanName}_Long_${System.currentTimeMillis()}.jpg")
-            }
-            return cacheFile
-        } finally {
-            longBitmap.recycle()
+            outputFiles
         }
     }
 
@@ -646,35 +720,37 @@ object PdfTools {
      */
     fun exportPdfToDownloads(context: Context, pdfFile: File, docName: String): Boolean {
         if (!pdfFile.exists()) return false
-        val cleanName = docName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(50)
-        val fileName = "${cleanName}.pdf"
+        val cleanName = sanitizeFileName(docName, 50)
+        val fileName = "${cleanName}_${java.util.UUID.randomUUID().toString().take(6)}.pdf"
         var insertedUri: Uri? = null
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BestScan")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
+            withReadablePdf(context, pdfFile) { readable ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/BestScan")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@withReadablePdf false
+                    insertedUri = uri
+                    val outStream = context.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Could not open Downloads stream")
+                    outStream.use { out ->
+                        FileInputStream(readable).use { input -> input.copyTo(out) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    context.contentResolver.update(uri, values, null, null)
+                    true
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BestScan")
+                    if (!dir.exists() && !dir.mkdirs()) return@withReadablePdf false
+                    readable.copyTo(File(dir, fileName), overwrite = true)
+                    true
                 }
-                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return false
-                insertedUri = uri
-                val outStream = context.contentResolver.openOutputStream(uri)
-                    ?: throw IllegalStateException("Could not open Downloads stream")
-                outStream.use { out ->
-                    FileInputStream(pdfFile).use { input -> input.copyTo(out) }
-                }
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
-                true
-            } else {
-                @Suppress("DEPRECATION")
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BestScan")
-                if (!dir.exists() && !dir.mkdirs()) return false
-                pdfFile.copyTo(File(dir, fileName), overwrite = true)
-                true
             }
         } catch (_: Exception) {
             insertedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
@@ -692,25 +768,19 @@ object PdfTools {
         extractedText: String,
         emptyFallback: String = ""
     ): File {
-        val cleanName = docName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40).ifBlank { "BestScan_Doc" }
-        val outFile = File(context.cacheDir, "${cleanName}.docx")
+        val cleanName = sanitizeFileName(docName, 36)
+        val outFile = File(shareTempDir(context), "${cleanName}_${java.util.UUID.randomUUID().toString().take(6)}.docx")
         return WordDocxBuilder.writeDocx(outFile, docName, extractedText, emptyFallback)
     }
 
     /**
-     * Creates a UTF-8 CSV spreadsheet file (opens cleanly in Excel & Google Sheets) from extracted lines.
+     * Creates a UTF-8 CSV spreadsheet file with formula-injection neutralization
+     * (prefixes cells starting with =, +, -, @, tab, or CR with a single quote).
      */
     fun createExcelCsv(context: Context, docName: String, extractedText: String): File {
-        val cleanName = docName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
-        val outFile = File(context.cacheDir, "${cleanName}.csv")
-        val sb = StringBuilder()
-        sb.append('\uFEFF')
-        sb.append("Line,Content\n")
-        extractedText.lines().filter { it.isNotBlank() }.forEachIndexed { idx, line ->
-            val escaped = line.replace("\"", "\"\"")
-            sb.append("${idx + 1},\"$escaped\"\n")
-        }
-        outFile.writeText(sb.toString(), Charsets.UTF_8)
+        val cleanName = sanitizeFileName(docName, 36)
+        val outFile = File(shareTempDir(context), "${cleanName}_${java.util.UUID.randomUUID().toString().take(6)}.csv")
+        outFile.writeText(CsvFormatter.formatLinesAsCsv(extractedText), Charsets.UTF_8)
         return outFile
     }
 
@@ -739,42 +809,58 @@ object PdfTools {
         return safeStartActivity(context, Intent.createChooser(shareIntent, title))
     }
 
+    fun shareMultipleFiles(context: Context, files: List<File>, mimeType: String, title: String): Boolean {
+        val existing = files.filter { it.exists() }
+        if (existing.isEmpty()) return false
+        if (existing.size == 1) return shareFile(context, existing.first(), mimeType, title)
+        val uris = ArrayList<Uri>(existing.size)
+        existing.forEach { file ->
+            uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file))
+        }
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mimeType
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return safeStartActivity(context, Intent.createChooser(intent, title))
+    }
+
     fun sharePdf(context: Context, pdfFile: File, documentName: String): Boolean {
-        return shareFile(context, pdfFile, "application/pdf", "$documentName.pdf")
+        if (!pdfFile.exists()) return false
+        val fileToShare = if (DocumentCrypto.isEncrypted(pdfFile)) {
+            val clean = sanitizeFileName(documentName, 36)
+            val tmp = File(shareTempDir(context), "${clean}_${java.util.UUID.randomUUID().toString().take(6)}.pdf")
+            withReadablePdf(context, pdfFile) { readable -> readable.copyTo(tmp, overwrite = true) }
+            tmp
+        } else {
+            pdfFile
+        }
+        return shareFile(context, fileToShare, "application/pdf", "$documentName.pdf")
     }
 
     fun sharePdfAsImages(context: Context, pdfFile: File, documentName: String): Boolean {
-        val cleanName = documentName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(30)
-        val uris = ArrayList<Uri>()
+        val cleanName = sanitizeFileName(documentName, 30)
+        val uniqueTag = java.util.UUID.randomUUID().toString().take(6)
+        val files = mutableListOf<File>()
 
-        forEachRenderedPage(pdfFile, maxWidth = 1200) { idx, _, bmp ->
-            val imgFile = File(context.cacheDir, "${cleanName}_share_${idx + 1}.jpg")
-            FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile))
-        }
-
-        if (uris.isEmpty()) return false
-
-        return if (uris.size == 1) {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/jpeg"
-                putExtra(Intent.EXTRA_STREAM, uris.first())
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        withReadablePdf(context, pdfFile) { readable ->
+            forEachRenderedPage(readable, maxWidth = 1200) { idx, _, bmp ->
+                val imgFile = File(shareTempDir(context), "${cleanName}_share_${uniqueTag}_${idx + 1}.jpg")
+                FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                files.add(imgFile)
             }
-            safeStartActivity(context, Intent.createChooser(intent, documentName))
-        } else {
-            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                type = "image/jpeg"
-                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            safeStartActivity(context, Intent.createChooser(intent, documentName))
         }
+        return shareMultipleFiles(context, files, "image/jpeg", documentName)
     }
 
     fun printPdf(context: Context, pdfFile: File, jobName: String): Boolean {
         if (!pdfFile.exists()) return false
         val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return false
+        val (readablePdf, isTemp) = try {
+            DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
+        } catch (_: Exception) {
+            return false
+        }
         val adapter = object : PrintDocumentAdapter() {
             override fun onLayout(
                 oldAttributes: PrintAttributes?,
@@ -806,7 +892,7 @@ object PdfTools {
                     return
                 }
                 try {
-                    FileInputStream(pdfFile).use { input ->
+                    FileInputStream(readablePdf).use { input ->
                         FileOutputStream(fd).use { output ->
                             input.copyTo(output)
                         }
@@ -816,11 +902,16 @@ object PdfTools {
                     callback?.onWriteFailed(e.message)
                 }
             }
+
+            override fun onFinish() {
+                if (isTemp) runCatching { readablePdf.delete() }
+            }
         }
         return try {
             printManager.print("BestScan - $jobName", adapter, PrintAttributes.Builder().build())
             true
         } catch (_: Exception) {
+            if (isTemp) runCatching { readablePdf.delete() }
             false
         }
     }
