@@ -101,8 +101,18 @@ class MetadataStore(private val baseDir: File) {
                 isMetadataCorrupted = false
                 val (docs, migratedLegacyPin) = rawResult.data
                 val sorted = docs.sortedByDescending { it.createdAt }
-                if (migratedLegacyPin || rawResult.recoveredFromBackup) {
-                    writeAtomicallyWithBackup(metadataFile, metadataBackup, serializeDocuments(sorted))
+                if (migratedLegacyPin) {
+                    // Write hashed metadata atomically first, then remove .bak so no plaintext pinCode remains on disk
+                    writeAtomicallyOnly(metadataFile, serializeDocuments(sorted))
+                    deleteBackupArtifacts(metadataBackup)
+                } else {
+                    if (rawResult.recoveredFromBackup) {
+                        writeAtomicallyWithBackup(metadataFile, metadataBackup, serializeDocuments(sorted))
+                    }
+                    // Scrub any pre-existing backup left over from an earlier migration containing plaintext pinCode
+                    if (backupContainsLegacyPlainPin(metadataBackup)) {
+                        deleteBackupArtifacts(metadataBackup)
+                    }
                 }
                 StorageReadResult.Success(sorted, rawResult.recoveredFromBackup)
             }
@@ -173,9 +183,33 @@ class MetadataStore(private val baseDir: File) {
         }
 
         // 2. Write new content to temp file, fsync, then atomically replace target
+        writeAtomicallyOnly(target, content)
+    }
+
+    private fun writeAtomicallyOnly(target: File, content: String) {
+        if (!baseDir.exists()) baseDir.mkdirs()
         val tmp = File(baseDir, "${target.name}.tmp")
         writeAndSync(tmp, content.toByteArray(Charsets.UTF_8))
         replaceAtomically(tmp, target)
+    }
+
+    private fun deleteBackupArtifacts(backup: File) {
+        runCatching { if (backup.exists()) backup.delete() }
+        val bakTmp = File(baseDir, "${backup.name}.tmp")
+        runCatching { if (bakTmp.exists()) bakTmp.delete() }
+    }
+
+    private fun backupContainsLegacyPlainPin(backup: File): Boolean {
+        if (!backup.exists()) return false
+        return runCatching {
+            val raw = backup.readText(Charsets.UTF_8)
+            val array = JSONArray(raw)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                if (obj.optString("pinCode", "").isNotEmpty()) return@runCatching true
+            }
+            false
+        }.getOrDefault(false)
     }
 
     private fun writeAndSync(file: File, bytes: ByteArray) {
@@ -204,6 +238,10 @@ class MetadataStore(private val baseDir: File) {
         var migratedLegacyPin = false
         for (i in 0 until array.length()) {
             val obj = array.getJSONObject(i)
+            val legacyPlainPin = obj.optString("pinCode", "").ifEmpty { null }
+            if (legacyPlainPin != null) {
+                migratedLegacyPin = true
+            }
             val pdfPath = obj.getString("pdfPath")
             val pdfFile = File(pdfPath)
             if (pdfFile.exists()) {
@@ -215,13 +253,9 @@ class MetadataStore(private val baseDir: File) {
                     }
                 }
                 val storedHash = obj.optString("pinHash", "").ifEmpty { null }
-                val legacyPlainPin = obj.optString("pinCode", "").ifEmpty { null }
                 val effectiveHash = when {
                     storedHash != null -> storedHash
-                    legacyPlainPin != null -> {
-                        migratedLegacyPin = true
-                        PinManager.migrateIfNeeded(legacyPlainPin)
-                    }
+                    legacyPlainPin != null -> PinManager.migrateIfNeeded(legacyPlainPin)
                     else -> null
                 }
                 result.add(

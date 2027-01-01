@@ -78,12 +78,14 @@ class MetadataStoreTest {
     }
 
     @Test
-    fun legacyPlaintextPinCode_migratesAutomaticallyToSaltedHash() = runBlocking {
+    fun legacyPlaintextPinCode_migratesAutomaticallyToSaltedHashAndRemovesBackup() = runBlocking {
         val pdf = createDummyPdf("locked.pdf")
         val primary = File(tempFolder.root, "metadata.json")
-        primary.writeText(
+        val backup = File(tempFolder.root, "metadata.json.bak")
+        val legacyJson =
             """[{"id":"legacy1","name":"Secret","pdfPath":"${pdf.absolutePath.replace("\\", "\\\\")}","thumbnailPath":"","pageCount":1,"createdAt":10,"scanMode":"PDF","fileSizeBytes":4,"folderId":"","pinCode":"5678","tags":[]}]"""
-        )
+        primary.writeText(legacyJson)
+        backup.writeText(legacyJson)
 
         val store = MetadataStore(tempFolder.root)
         val res = store.readDocuments() as StorageReadResult.Success
@@ -92,11 +94,32 @@ class MetadataStoreTest {
         assertTrue(PinManager.isHashed(migratedHash))
         assertTrue(PinManager.verifyPin("5678", migratedHash))
 
-        // On-disk metadata no longer contains plaintext pinCode
+        // On-disk metadata no longer contains plaintext pinCode, and legacy backup is deleted
         val persistedText = primary.readText()
         assertFalse(persistedText.contains("\"pinCode\""))
         assertFalse(persistedText.contains("5678"))
         assertTrue(persistedText.contains("\"pinHash\""))
+        assertFalse("metadata.json.bak must be removed after legacy PIN migration", backup.exists())
+    }
+
+    @Test
+    fun preExistingBackupWithLegacyPlaintextPinCode_isRemovedOnRead() = runBlocking {
+        val pdf = createDummyPdf("migrated.pdf")
+        val hash = PinManager.hashPin("1357", iterations = 2_000)
+        val primary = File(tempFolder.root, "metadata.json")
+        val backup = File(tempFolder.root, "metadata.json.bak")
+        val escapedPath = pdf.absolutePath.replace("\\", "\\\\")
+        primary.writeText(
+            """[{"id":"doc1","name":"Migrated","pdfPath":"$escapedPath","thumbnailPath":"","pageCount":1,"createdAt":10,"scanMode":"PDF","fileSizeBytes":4,"folderId":"","pinHash":"$hash","tags":[]}]"""
+        )
+        backup.writeText(
+            """[{"id":"doc1","name":"Migrated","pdfPath":"$escapedPath","thumbnailPath":"","pageCount":1,"createdAt":10,"scanMode":"PDF","fileSizeBytes":4,"folderId":"","pinCode":"1357","tags":[]}]"""
+        )
+
+        val store = MetadataStore(tempFolder.root)
+        val res = store.readDocuments() as StorageReadResult.Success
+        assertEquals(1, res.data.size)
+        assertFalse("Stale metadata.json.bak containing plaintext pinCode must be deleted", backup.exists())
     }
 
     @Test
