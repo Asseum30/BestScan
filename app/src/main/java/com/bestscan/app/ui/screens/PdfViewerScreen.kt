@@ -154,8 +154,8 @@ fun PdfViewerScreen(
                                 .weight(1f, fill = false)
                                 .clickable { renameInput = document.name; showRenameDialog = true }
                         )
-                        IconButton(onClick = { renameInput = document.name; showRenameDialog = true }, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Edit, contentDescription = s.rename, modifier = Modifier.size(16.dp))
+                        IconButton(onClick = { renameInput = document.name; showRenameDialog = true }) {
+                            Icon(Icons.Default.Edit, contentDescription = s.rename, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(4.dp))
                         Surface(
@@ -173,12 +173,12 @@ fun PdfViewerScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = s.close)
                     }
                 },
                 actions = {
                     IconButton(onClick = { showMoreSheet = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = null)
+                        Icon(Icons.Default.MoreVert, contentDescription = s.allTools)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
