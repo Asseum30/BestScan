@@ -21,11 +21,15 @@ import java.io.File
  * - Never manually recycles bitmaps that Compose ImageBitmap may still be drawing,
  *   letting GC reclaim evicted bitmaps safely without "trying to use a recycled bitmap" crashes.
  */
-class PdfPageLoader(private val pdfFile: File) : Closeable {
+class PdfPageLoader(
+    context: android.content.Context,
+    private val pdfFile: File
+) : Closeable {
 
     private val mutex = Mutex()
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
+    private var decryptedTempFile: File? = null
 
     @Volatile
     private var isClosed: Boolean = false
@@ -45,7 +49,9 @@ class PdfPageLoader(private val pdfFile: File) : Closeable {
         var count = 0
         if (pdfFile.exists()) {
             try {
-                val fd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                val (readable, isTemp) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
+                if (isTemp) decryptedTempFile = readable
+                val fd = ParcelFileDescriptor.open(readable, ParcelFileDescriptor.MODE_READ_ONLY)
                 val r = PdfRenderer(fd)
                 fileDescriptor = fd
                 renderer = r
@@ -103,5 +109,7 @@ class PdfPageLoader(private val pdfFile: File) : Closeable {
         } catch (_: Exception) {
         }
         fileDescriptor = null
+        decryptedTempFile?.let { runCatching { it.delete() } }
+        decryptedTempFile = null
     }
 }

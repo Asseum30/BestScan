@@ -82,9 +82,10 @@ object OcrHelper {
             }
         }
 
+        val (readablePdf, isTempPdf) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
         val resultBuilder = StringBuilder()
         try {
-            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+            ParcelFileDescriptor.open(readablePdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
                 PdfRenderer(fd).use { renderer ->
                     val totalPages = renderer.pageCount
                     for (index in 0 until totalPages) {
@@ -122,6 +123,7 @@ object OcrHelper {
         } finally {
             mlKitRecognizer?.close()
             tess?.recycle()
+            if (isTempPdf) runCatching { readablePdf.delete() }
         }
 
         resultBuilder.toString().trim()

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import com.bestscan.app.model.DocumentFolder
 import com.bestscan.app.model.ScannedDocument
+import com.bestscan.app.util.DocumentCrypto
 import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.PinManager
@@ -19,7 +20,10 @@ import java.util.UUID
 
 /**
  * Local persistent storage for BestScan documents & folders.
- * Delegates all metadata persistence to MetadataStore (Mutex + atomic write + backup + corruption guard).
+ * - Uses MetadataStore (Mutex + atomic writes + backup + read-failure guard).
+ * - Encrypts locked documents and their thumbnails via Android Keystore AES-256-GCM (DocumentCrypto),
+ *   including automatic migration of previously locked plaintext documents.
+ * - Generates collision-free UUID-suffixed filenames.
  */
 class DocumentRepository(private val context: Context) {
 
@@ -33,12 +37,54 @@ class DocumentRepository(private val context: Context) {
     val hasCorruptedMetadata: Boolean
         get() = store.isMetadataCorrupted || store.isFoldersCorrupted
 
-    private fun timestamp(): String =
+    private fun uniqueFileStamp(): String {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val shortUuid = UUID.randomUUID().toString().replace("-", "").take(8)
+        return "${ts}_$shortUuid"
+    }
+
+    private fun displayStamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    private fun encryptFilesIfLocked(pdfFile: File, thumbFile: File?, isLocked: Boolean) {
+        if (!isLocked) return
+        DocumentCrypto.encryptFileInPlace(pdfFile)
+        if (thumbFile != null && thumbFile.exists()) {
+            DocumentCrypto.encryptFileInPlace(thumbFile)
+        }
+    }
+
+    private fun decryptFiles(pdfFile: File, thumbFile: File?) {
+        DocumentCrypto.decryptFileInPlace(pdfFile)
+        if (thumbFile != null && thumbFile.exists()) {
+            DocumentCrypto.decryptFileInPlace(thumbFile)
+        }
+    }
+
+    private inline fun <T> withReadablePdf(doc: ScannedDocument, block: (File) -> T): T {
+        val (readable, isTemp) = DocumentCrypto.prepareReadableFile(context, File(doc.pdfPath), "pdf")
+        return try {
+            block(readable)
+        } finally {
+            if (isTemp) runCatching { readable.delete() }
+        }
+    }
 
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
         when (val res = store.readDocuments()) {
-            is StorageReadResult.Success -> res.data
+            is StorageReadResult.Success -> {
+                // Safe migration: encrypt any legacy locked documents & thumbnails that are still plaintext
+                res.data.forEach { doc ->
+                    if (doc.isLocked) {
+                        encryptFilesIfLocked(
+                            pdfFile = File(doc.pdfPath),
+                            thumbFile = doc.thumbnailPath?.let { File(it) },
+                            isLocked = true
+                        )
+                    }
+                }
+                res.data
+            }
             is StorageReadResult.Corrupted -> emptyList()
         }
     }
@@ -82,6 +128,10 @@ class DocumentRepository(private val context: Context) {
         val hasThumb = PdfTools.generateThumbnail(pdfFile, thumbFile)
         val actualPages = pageCount.takeIf { it > 0 } ?: PdfTools.getPdfPageCount(pdfFile).coerceAtLeast(1)
 
+        if (!pinHash.isNullOrBlank()) {
+            encryptFilesIfLocked(pdfFile, if (hasThumb) thumbFile else null, isLocked = true)
+        }
+
         val newDoc = ScannedDocument(
             id = id,
             name = name,
@@ -99,7 +149,6 @@ class DocumentRepository(private val context: Context) {
         return if (res is StorageReadResult.Success) {
             newDoc
         } else {
-            // Do not leave orphaned files when metadata store refuses write due to corruption
             pdfFile.delete()
             if (hasThumb) thumbFile.delete()
             null
@@ -112,9 +161,10 @@ class DocumentRepository(private val context: Context) {
         scanMode: String = "PDF",
         applyTimestamp: Boolean = false
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val tempPdf = File(docsDir, "BestScan_${ts}_raw.pdf")
-        val finalPdf = File(docsDir, "BestScan_$ts.pdf")
+        val stamp = uniqueFileStamp()
+        val label = displayStamp()
+        val tempPdf = File(docsDir, "BestScan_${stamp}_raw.pdf")
+        val finalPdf = File(docsDir, "BestScan_$stamp.pdf")
 
         val copied = context.contentResolver.openInputStream(sourcePdfUri)?.use { input ->
             FileOutputStream(if (applyTimestamp) tempPdf else finalPdf).use { output ->
@@ -126,35 +176,38 @@ class DocumentRepository(private val context: Context) {
         if (!copied) return@withContext null
 
         val pages = if (applyTimestamp) {
-            val count = PdfTools.applyTimestampToPdf(tempPdf, finalPdf)
-            tempPdf.delete()
+            val count = try {
+                PdfTools.applyTimestampToPdf(tempPdf, finalPdf)
+            } finally {
+                tempPdf.delete()
+            }
             count
         } else {
             pageCount
         }
 
         if (!finalPdf.exists()) return@withContext null
-        insertDocument("BestScan $ts", finalPdf, pages, scanMode)
+        insertDocument("BestScan $label", finalPdf, pages, scanMode)
     }
 
     suspend fun saveIdCardDocument(pageImageUris: List<Uri>): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_ID_$ts.pdf")
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_ID_$stamp.pdf")
         if (!PdfTools.createIdCardPdf(context, pageImageUris, pdfFile)) return@withContext null
-        insertDocument("ID Card $ts", pdfFile, 1, "ID 2×1")
+        insertDocument("ID Card ${displayStamp()}", pdfFile, 1, "ID 2×1")
     }
 
     suspend fun importImagesAsDocument(imageUris: List<Uri>): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_IMG_$ts.pdf")
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_IMG_$stamp.pdf")
         val count = PdfTools.createPdfFromImages(context, imageUris, pdfFile)
         if (count == 0) return@withContext null
-        insertDocument("Images $ts", pdfFile, count, "IMG→PDF")
+        insertDocument("Images ${displayStamp()}", pdfFile, count, "IMG→PDF")
     }
 
     suspend fun importPdfFile(pdfUri: Uri, displayName: String?): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_IMP_$ts.pdf")
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_IMP_$stamp.pdf")
         val copied = context.contentResolver.openInputStream(pdfUri)?.use { input ->
             FileOutputStream(pdfFile).use { output -> input.copyTo(output) }
             true
@@ -165,28 +218,34 @@ class DocumentRepository(private val context: Context) {
             pdfFile.delete()
             return@withContext null
         }
-        val cleanTitle = displayName?.removeSuffix(".pdf")?.ifBlank { null } ?: "Imported $ts"
+        val cleanTitle = displayName?.removeSuffix(".pdf")?.ifBlank { null } ?: "Imported ${displayStamp()}"
         insertDocument(cleanTitle, pdfFile, pageCount, "PDF")
     }
 
     suspend fun createCollageDocument(imageUris: List<Uri>): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_Collage_$ts.pdf")
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_Collage_$stamp.pdf")
         if (!PdfTools.createCollagePdf(context, imageUris, pdfFile)) return@withContext null
-        insertDocument("Collage $ts", pdfFile, 1, "Collage")
+        insertDocument("Collage ${displayStamp()}", pdfFile, 1, "Collage")
     }
 
     suspend fun appendPagesToDocument(
         doc: ScannedDocument,
         newImageUris: List<Uri>
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val newPdf = File(docsDir, "BestScan_Updated_$ts.pdf")
-        val totalPages = PdfTools.appendImagesToPdf(context, File(doc.pdfPath), newImageUris, newPdf)
+        val stamp = uniqueFileStamp()
+        val newPdf = File(docsDir, "BestScan_Updated_$stamp.pdf")
+        val totalPages = withReadablePdf(doc) { readablePdf ->
+            PdfTools.appendImagesToPdf(context, readablePdf, newImageUris, newPdf)
+        }
         if (totalPages == 0 || !newPdf.exists()) return@withContext null
 
         val thumbFile = doc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${doc.id}.jpg")
         val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
+        if (doc.isLocked) {
+            encryptFilesIfLocked(newPdf, if (hasThumb) thumbFile else null, isLocked = true)
+        }
+
         val updatedDoc = doc.copy(
             pdfPath = newPdf.absolutePath,
             thumbnailPath = if (hasThumb) thumbFile.absolutePath else null,
@@ -208,9 +267,11 @@ class DocumentRepository(private val context: Context) {
         signatureBitmap: Bitmap,
         targetPageIndex: Int
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_Signed_$ts.pdf")
-        val count = PdfTools.applySignatureToPdf(File(sourceDoc.pdfPath), signatureBitmap, targetPageIndex, pdfFile)
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_Signed_$stamp.pdf")
+        val count = withReadablePdf(sourceDoc) { readablePdf ->
+            PdfTools.applySignatureToPdf(readablePdf, signatureBitmap, targetPageIndex, pdfFile)
+        }
         if (count == 0) return@withContext null
         insertDocument(
             name = "${sourceDoc.name} (Signed)",
@@ -226,9 +287,11 @@ class DocumentRepository(private val context: Context) {
         sourceDoc: ScannedDocument,
         watermarkText: String
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_WM_$ts.pdf")
-        val count = PdfTools.applyWatermarkToPdf(File(sourceDoc.pdfPath), watermarkText, pdfFile)
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_WM_$stamp.pdf")
+        val count = withReadablePdf(sourceDoc) { readablePdf ->
+            PdfTools.applyWatermarkToPdf(readablePdf, watermarkText, pdfFile)
+        }
         if (count == 0) return@withContext null
         insertDocument(
             name = "${sourceDoc.name} (WM)",
@@ -245,9 +308,11 @@ class DocumentRepository(private val context: Context) {
         pageIndices: List<Int>,
         asNewCopy: Boolean
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val ts = timestamp()
-        val newPdf = File(docsDir, "BestScan_Pages_$ts.pdf")
-        val count = PdfTools.rebuildPdfWithPageOrder(File(sourceDoc.pdfPath), pageIndices, newPdf)
+        val stamp = uniqueFileStamp()
+        val newPdf = File(docsDir, "BestScan_Pages_$stamp.pdf")
+        val count = withReadablePdf(sourceDoc) { readablePdf ->
+            PdfTools.rebuildPdfWithPageOrder(readablePdf, pageIndices, newPdf)
+        }
         if (count == 0) return@withContext null
 
         if (asNewCopy) {
@@ -262,6 +327,9 @@ class DocumentRepository(private val context: Context) {
         } else {
             val thumbFile = sourceDoc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${sourceDoc.id}.jpg")
             val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
+            if (sourceDoc.isLocked) {
+                encryptFilesIfLocked(newPdf, if (hasThumb) thumbFile else null, isLocked = true)
+            }
             val updated = sourceDoc.copy(
                 pdfPath = newPdf.absolutePath,
                 thumbnailPath = if (hasThumb) thumbFile.absolutePath else null,
@@ -284,17 +352,27 @@ class DocumentRepository(private val context: Context) {
         mergedName: String
     ): ScannedDocument? = withContext(Dispatchers.IO) {
         if (docsToMerge.size < 2) return@withContext null
-        val ts = timestamp()
-        val pdfFile = File(docsDir, "BestScan_Merged_$ts.pdf")
-        val totalPages = PdfTools.mergePdfFiles(docsToMerge.map { File(it.pdfPath) }, pdfFile)
-        if (totalPages == 0) return@withContext null
-        insertDocument(
-            name = mergedName.ifBlank { "Merged $ts" },
-            pdfFile = pdfFile,
-            pageCount = totalPages,
-            scanMode = "Merged",
-            pinHash = LockPolicy.inheritedPinHash(docsToMerge)
-        )
+        val stamp = uniqueFileStamp()
+        val pdfFile = File(docsDir, "BestScan_Merged_$stamp.pdf")
+        val tempDecrypted = mutableListOf<File>()
+        try {
+            val readableFiles = docsToMerge.map { doc ->
+                val (file, isTemp) = DocumentCrypto.prepareReadableFile(context, File(doc.pdfPath), "pdf")
+                if (isTemp) tempDecrypted.add(file)
+                file
+            }
+            val totalPages = PdfTools.mergePdfFiles(readableFiles, pdfFile)
+            if (totalPages == 0) return@withContext null
+            insertDocument(
+                name = mergedName.ifBlank { "Merged ${displayStamp()}" },
+                pdfFile = pdfFile,
+                pageCount = totalPages,
+                scanMode = "Merged",
+                pinHash = LockPolicy.inheritedPinHash(docsToMerge)
+            )
+        } finally {
+            tempDecrypted.forEach { runCatching { it.delete() } }
+        }
     }
 
     suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
@@ -324,8 +402,25 @@ class DocumentRepository(private val context: Context) {
     suspend fun updateDocumentPin(id: String, rawPin: String?): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
             val hashed = rawPin?.takeIf { it.isNotBlank() }?.let { PinManager.hashPin(it) }
+            val currentDocs = loadDocuments()
+            val target = currentDocs.find { it.id == id }
+            if (target != null) {
+                val pdfFile = File(target.pdfPath)
+                val thumbFile = target.thumbnailPath?.let { File(it) }
+                if (hashed != null) {
+                    encryptFilesIfLocked(pdfFile, thumbFile, isLocked = true)
+                } else {
+                    decryptFiles(pdfFile, thumbFile)
+                }
+            }
             val res = store.mutateDocuments { list ->
-                list.map { if (it.id == id) it.copy(pinHash = hashed) else it }
+                list.map { doc ->
+                    if (doc.id == id) {
+                        doc.copy(pinHash = hashed, fileSizeBytes = File(doc.pdfPath).length())
+                    } else {
+                        doc
+                    }
+                }
             }
             (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
