@@ -5,11 +5,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import com.bestscan.app.model.DocumentFolder
 import com.bestscan.app.model.ScannedDocument
+import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
+import com.bestscan.app.util.PinManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -18,7 +18,8 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Local persistent storage for BestScan documents & folders (100% private & offline).
+ * Local persistent storage for BestScan documents & folders.
+ * Delegates all metadata persistence to MetadataStore (Mutex + atomic write + backup + corruption guard).
  */
 class DocumentRepository(private val context: Context) {
 
@@ -27,141 +28,45 @@ class DocumentRepository(private val context: Context) {
             if (!exists()) mkdirs()
         }
 
-    private val metadataFile: File
-        get() = File(docsDir, "metadata.json")
+    private val store: MetadataStore by lazy { MetadataStore(docsDir) }
 
-    private val foldersFile: File
-        get() = File(docsDir, "folders.json")
+    val hasCorruptedMetadata: Boolean
+        get() = store.isMetadataCorrupted || store.isFoldersCorrupted
 
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
-        if (!metadataFile.exists()) return@withContext emptyList()
-        try {
-            val array = JSONArray(metadataFile.readText())
-            val result = mutableListOf<ScannedDocument>()
-            var migratedLegacyPin = false
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                val pdfPath = obj.getString("pdfPath")
-                if (File(pdfPath).exists()) {
-                    val tagsArray = obj.optJSONArray("tags")
-                    val tags = mutableListOf<String>()
-                    if (tagsArray != null) {
-                        for (t in 0 until tagsArray.length()) {
-                            tags.add(tagsArray.getString(t))
-                        }
-                    }
-                    val storedHash = obj.optString("pinHash", "").ifEmpty { null }
-                    val legacyPlainPin = obj.optString("pinCode", "").ifEmpty { null }
-                    val effectiveHash = when {
-                        storedHash != null -> storedHash
-                        legacyPlainPin != null -> {
-                            migratedLegacyPin = true
-                            com.bestscan.app.util.PinManager.migrateIfNeeded(legacyPlainPin)
-                        }
-                        else -> null
-                    }
-                    result.add(
-                        ScannedDocument(
-                            id = obj.getString("id"),
-                            name = obj.getString("name"),
-                            pdfPath = pdfPath,
-                            thumbnailPath = obj.optString("thumbnailPath", "").ifEmpty { null },
-                            pageCount = obj.optInt("pageCount", 1),
-                            createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                            scanMode = obj.optString("scanMode", "PDF"),
-                            fileSizeBytes = File(pdfPath).length(),
-                            folderId = obj.optString("folderId", "").ifEmpty { null },
-                            tags = tags,
-                            pinHash = effectiveHash
-                        )
-                    )
-                }
-            }
-            val sorted = result.sortedByDescending { it.createdAt }
-            if (migratedLegacyPin) {
-                saveMetadata(sorted)
-            }
-            sorted
-        } catch (e: Exception) {
-            emptyList()
+        when (val res = store.readDocuments()) {
+            is StorageReadResult.Success -> res.data
+            is StorageReadResult.Corrupted -> emptyList()
         }
-    }
-
-    private fun saveMetadata(documents: List<ScannedDocument>) {
-        val array = JSONArray()
-        documents.forEach { doc ->
-            val obj = JSONObject().apply {
-                put("id", doc.id)
-                put("name", doc.name)
-                put("pdfPath", doc.pdfPath)
-                put("thumbnailPath", doc.thumbnailPath ?: "")
-                put("pageCount", doc.pageCount)
-                put("createdAt", doc.createdAt)
-                put("scanMode", doc.scanMode)
-                put("fileSizeBytes", doc.fileSizeBytes)
-                put("folderId", doc.folderId ?: "")
-                put("pinHash", doc.pinHash ?: "")
-                put("tags", JSONArray(doc.tags))
-            }
-            array.put(obj)
-        }
-        metadataFile.writeText(array.toString())
     }
 
     suspend fun loadFolders(): List<DocumentFolder> = withContext(Dispatchers.IO) {
-        if (!foldersFile.exists()) return@withContext emptyList()
-        try {
-            val array = JSONArray(foldersFile.readText())
-            val list = mutableListOf<DocumentFolder>()
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                list.add(
-                    DocumentFolder(
-                        id = obj.getString("id"),
-                        name = obj.getString("name"),
-                        createdAt = obj.optLong("createdAt", System.currentTimeMillis())
-                    )
-                )
-            }
-            list.sortedByDescending { it.createdAt }
-        } catch (e: Exception) {
-            emptyList()
+        when (val res = store.readFolders()) {
+            is StorageReadResult.Success -> res.data
+            is StorageReadResult.Corrupted -> emptyList()
         }
-    }
-
-    private fun saveFolders(folders: List<DocumentFolder>) {
-        val array = JSONArray()
-        folders.forEach { folder ->
-            array.put(
-                JSONObject().apply {
-                    put("id", folder.id)
-                    put("name", folder.name)
-                    put("createdAt", folder.createdAt)
-                }
-            )
-        }
-        foldersFile.writeText(array.toString())
     }
 
     suspend fun createFolder(name: String): List<DocumentFolder> = withContext(Dispatchers.IO) {
-        val existing = loadFolders().toMutableList()
-        existing.add(0, DocumentFolder(UUID.randomUUID().toString(), name.trim(), System.currentTimeMillis()))
-        saveFolders(existing)
-        existing
+        val folder = DocumentFolder(UUID.randomUUID().toString(), name.trim(), System.currentTimeMillis())
+        when (val res = store.mutateFolders { listOf(folder) + it }) {
+            is StorageReadResult.Success -> res.data
+            is StorageReadResult.Corrupted -> emptyList()
+        }
     }
 
     suspend fun deleteFolder(folderId: String): Pair<List<DocumentFolder>, List<ScannedDocument>> =
         withContext(Dispatchers.IO) {
-            val updatedFolders = loadFolders().filterNot { it.id == folderId }
-            saveFolders(updatedFolders)
-            val updatedDocs = loadDocuments().map { doc ->
-                if (doc.folderId == folderId) doc.copy(folderId = null) else doc
+            val foldersRes = store.mutateFolders { list -> list.filterNot { it.id == folderId } }
+            val docsRes = store.mutateDocuments { list ->
+                list.map { doc -> if (doc.folderId == folderId) doc.copy(folderId = null) else doc }
             }
-            saveMetadata(updatedDocs)
-            updatedFolders to updatedDocs
+            val folders = (foldersRes as? StorageReadResult.Success)?.data ?: emptyList()
+            val docs = (docsRes as? StorageReadResult.Success)?.data ?: emptyList()
+            folders to docs
         }
 
     private suspend fun insertDocument(
@@ -171,7 +76,7 @@ class DocumentRepository(private val context: Context) {
         scanMode: String,
         folderId: String? = null,
         pinHash: String? = null
-    ): ScannedDocument {
+    ): ScannedDocument? {
         val id = UUID.randomUUID().toString()
         val thumbFile = File(docsDir, "thumb_$id.jpg")
         val hasThumb = PdfTools.generateThumbnail(pdfFile, thumbFile)
@@ -190,10 +95,15 @@ class DocumentRepository(private val context: Context) {
             pinHash = pinHash
         )
 
-        val existing = loadDocuments().toMutableList()
-        existing.add(0, newDoc)
-        saveMetadata(existing)
-        return newDoc
+        val res = store.mutateDocuments { listOf(newDoc) + it }
+        return if (res is StorageReadResult.Success) {
+            newDoc
+        } else {
+            // Do not leave orphaned files when metadata store refuses write due to corruption
+            pdfFile.delete()
+            if (hasThumb) thumbFile.delete()
+            null
+        }
     }
 
     suspend fun saveScannedPdf(
@@ -275,20 +185,22 @@ class DocumentRepository(private val context: Context) {
         val totalPages = PdfTools.appendImagesToPdf(context, File(doc.pdfPath), newImageUris, newPdf)
         if (totalPages == 0 || !newPdf.exists()) return@withContext null
 
-        // Replace old file safely
-        File(doc.pdfPath).delete()
         val thumbFile = doc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${doc.id}.jpg")
         val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
-
         val updatedDoc = doc.copy(
             pdfPath = newPdf.absolutePath,
             thumbnailPath = if (hasThumb) thumbFile.absolutePath else null,
             pageCount = totalPages,
             fileSizeBytes = newPdf.length()
         )
-        val all = loadDocuments().map { if (it.id == doc.id) updatedDoc else it }
-        saveMetadata(all)
-        updatedDoc
+        val res = store.mutateDocuments { list -> list.map { if (it.id == doc.id) updatedDoc else it } }
+        if (res is StorageReadResult.Success) {
+            File(doc.pdfPath).delete()
+            updatedDoc
+        } else {
+            newPdf.delete()
+            null
+        }
     }
 
     suspend fun saveSignedDocument(
@@ -306,7 +218,7 @@ class DocumentRepository(private val context: Context) {
             pageCount = count,
             scanMode = "Signed",
             folderId = sourceDoc.folderId,
-            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+            pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
         )
     }
 
@@ -324,7 +236,7 @@ class DocumentRepository(private val context: Context) {
             pageCount = count,
             scanMode = "Watermark",
             folderId = sourceDoc.folderId,
-            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+            pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
         )
     }
 
@@ -345,10 +257,9 @@ class DocumentRepository(private val context: Context) {
                 pageCount = count,
                 scanMode = "Extracted",
                 folderId = sourceDoc.folderId,
-                pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(listOf(sourceDoc))
+                pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
             )
         } else {
-            File(sourceDoc.pdfPath).delete()
             val thumbFile = sourceDoc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${sourceDoc.id}.jpg")
             val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
             val updated = sourceDoc.copy(
@@ -357,9 +268,14 @@ class DocumentRepository(private val context: Context) {
                 pageCount = count,
                 fileSizeBytes = newPdf.length()
             )
-            val all = loadDocuments().map { if (it.id == sourceDoc.id) updated else it }
-            saveMetadata(all)
-            updated
+            val res = store.mutateDocuments { list -> list.map { if (it.id == sourceDoc.id) updated else it } }
+            if (res is StorageReadResult.Success) {
+                File(sourceDoc.pdfPath).delete()
+                updated
+            } else {
+                newPdf.delete()
+                null
+            }
         }
     }
 
@@ -377,50 +293,58 @@ class DocumentRepository(private val context: Context) {
             pdfFile = pdfFile,
             pageCount = totalPages,
             scanMode = "Merged",
-            pinHash = com.bestscan.app.util.LockPolicy.inheritedPinHash(docsToMerge)
+            pinHash = LockPolicy.inheritedPinHash(docsToMerge)
         )
     }
 
     suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val updated = loadDocuments().map { if (it.id == id) it.copy(name = newName.trim()) else it }
-            saveMetadata(updated)
-            updated
+            val res = store.mutateDocuments { list ->
+                list.map { if (it.id == id) it.copy(name = newName.trim()) else it }
+            }
+            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun moveDocumentsToFolder(ids: Set<String>, folderId: String?): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val updated = loadDocuments().map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
-            saveMetadata(updated)
-            updated
+            val res = store.mutateDocuments { list ->
+                list.map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
+            }
+            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun updateDocumentTags(id: String, tags: List<String>): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val updated = loadDocuments().map { if (it.id == id) it.copy(tags = tags) else it }
-            saveMetadata(updated)
-            updated
+            val res = store.mutateDocuments { list ->
+                list.map { if (it.id == id) it.copy(tags = tags) else it }
+            }
+            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun updateDocumentPin(id: String, rawPin: String?): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val hashed = rawPin?.takeIf { it.isNotBlank() }?.let {
-                com.bestscan.app.util.PinManager.hashPin(it)
+            val hashed = rawPin?.takeIf { it.isNotBlank() }?.let { PinManager.hashPin(it) }
+            val res = store.mutateDocuments { list ->
+                list.map { if (it.id == id) it.copy(pinHash = hashed) else it }
             }
-            val updated = loadDocuments().map { if (it.id == id) it.copy(pinHash = hashed) else it }
-            saveMetadata(updated)
-            updated
+            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun deleteDocuments(ids: Set<String>): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val existing = loadDocuments()
-            existing.filter { ids.contains(it.id) }.forEach { target ->
-                File(target.pdfPath).delete()
-                target.thumbnailPath?.let { File(it).delete() }
+            var toDelete: List<ScannedDocument> = emptyList()
+            val res = store.mutateDocuments { list ->
+                toDelete = list.filter { ids.contains(it.id) }
+                list.filterNot { ids.contains(it.id) }
             }
-            val updated = existing.filterNot { ids.contains(it.id) }
-            saveMetadata(updated)
-            updated
+            if (res is StorageReadResult.Success) {
+                toDelete.forEach { target ->
+                    File(target.pdfPath).delete()
+                    target.thumbnailPath?.let { File(it).delete() }
+                }
+                res.data
+            } else {
+                loadDocuments()
+            }
         }
 }
