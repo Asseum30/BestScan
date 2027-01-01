@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +45,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.bestscan.app.i18n.LocalAppStrings
 
 private data class SignatureStroke(
     val points: List<Offset>,
@@ -57,36 +57,36 @@ fun SignatureDialog(
     onDismiss: () -> Unit,
     onSignatureConfirmed: (Bitmap) -> Unit
 ) {
+    val s = LocalAppStrings.current
     val strokes = remember { mutableStateListOf<SignatureStroke>() }
     var currentPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var selectedColor by remember { mutableStateOf(Color(0xFF0F172A)) }
     var canvasSize by remember { mutableStateOf(IntSize(600, 300)) }
 
     val inkColors = listOf(
-        Color(0xFF0F172A), // أسود رسمي
-        Color(0xFF1D4ED8), // أزرق حبر
-        Color(0xFFB91C1C)  // أحمر ختم
+        Color(0xFF0F172A),
+        Color(0xFF1D4ED8),
+        Color(0xFFB91C1C)
     )
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("ارسم توقيعك الإلكتروني") },
+        title = { Text(s.signatureTitle) },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "وقّع بإصبعك داخل الإطار، وسيُضاف التوقيع تلقائياً إلى المستند مجاناً.",
+                    text = s.signatureSubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // اختيار لون الحبر
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("لون القلم:", style = MaterialTheme.typography.labelMedium)
+                    Text(s.penColor, style = MaterialTheme.typography.labelMedium)
                     inkColors.forEach { color ->
                         val isSelected = selectedColor == color
                         Box(
@@ -106,7 +106,6 @@ fun SignatureDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // لوحة الرسم باللمس
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -121,9 +120,7 @@ fun SignatureDialog(
                             .matchParentSize()
                             .pointerInput(selectedColor) {
                                 detectDragGestures(
-                                    onDragStart = { offset ->
-                                        currentPoints = listOf(offset)
-                                    },
+                                    onDragStart = { offset -> currentPoints = listOf(offset) },
                                     onDrag = { change, _ ->
                                         change.consume()
                                         currentPoints = currentPoints + change.position
@@ -134,9 +131,7 @@ fun SignatureDialog(
                                             currentPoints = emptyList()
                                         }
                                     },
-                                    onDragCancel = {
-                                        currentPoints = emptyList()
-                                    }
+                                    onDragCancel = { currentPoints = emptyList() }
                                 )
                             }
                     ) {
@@ -148,11 +143,7 @@ fun SignatureDialog(
 
                         allToDraw.forEach { stroke ->
                             if (stroke.points.size == 1) {
-                                drawCircle(
-                                    color = stroke.color,
-                                    radius = 4f,
-                                    center = stroke.points.first()
-                                )
+                                drawCircle(color = stroke.color, radius = 4f, center = stroke.points.first())
                             } else if (stroke.points.size > 1) {
                                 val path = Path().apply {
                                     moveTo(stroke.points.first().x, stroke.points.first().y)
@@ -163,11 +154,7 @@ fun SignatureDialog(
                                 drawPath(
                                     path = path,
                                     color = stroke.color,
-                                    style = Stroke(
-                                        width = 8f,
-                                        cap = StrokeCap.Round,
-                                        join = StrokeJoin.Round
-                                    )
+                                    style = Stroke(width = 8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                                 )
                             }
                         }
@@ -175,7 +162,7 @@ fun SignatureDialog(
 
                     if (strokes.isEmpty() && currentPoints.isEmpty()) {
                         Text(
-                            text = "وقّع هنا...",
+                            text = s.signHere,
                             color = Color.LightGray,
                             modifier = Modifier.align(Alignment.Center)
                         )
@@ -184,10 +171,7 @@ fun SignatureDialog(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     OutlinedButton(
                         onClick = {
                             strokes.clear()
@@ -195,7 +179,7 @@ fun SignatureDialog(
                         },
                         enabled = strokes.isNotEmpty()
                     ) {
-                        Text("مسح اللوحة")
+                        Text(s.clearPad)
                     }
                 }
             }
@@ -231,18 +215,15 @@ fun SignatureDialog(
                             canvas.drawPath(path, paint)
                         }
                     }
-
                     onSignatureConfirmed(bitmap)
                 },
                 enabled = strokes.isNotEmpty()
             ) {
-                Text("حفظ وتوقيع PDF")
+                Text(s.applySignature)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("إلغاء")
-            }
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
         }
     )
 }

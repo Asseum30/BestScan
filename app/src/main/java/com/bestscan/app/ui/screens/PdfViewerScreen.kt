@@ -8,6 +8,8 @@ import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +29,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AddAPhoto
+import androidx.compose.material.icons.automirrored.filled.BrandingWatermark
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.ViewDay
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.Button
@@ -38,11 +54,15 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,12 +77,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.OcrHelper
 import com.bestscan.app.util.PdfTools
@@ -76,19 +100,42 @@ import java.io.File
 fun PdfViewerScreen(
     document: ScannedDocument,
     onBack: () -> Unit,
-    onSignDocument: (ScannedDocument, Bitmap, Int) -> Unit
+    onAddPagesFromCamera: (ScannedDocument) -> Unit,
+    onAddPagesFromGallery: (ScannedDocument) -> Unit,
+    onRenameDocument: (ScannedDocument, String) -> Unit,
+    onUpdateTags: (ScannedDocument, List<String>) -> Unit,
+    onSignDocument: (ScannedDocument, Bitmap, Int) -> Unit,
+    onApplyWatermark: (ScannedDocument, String) -> Unit,
+    onSavePageOrder: (ScannedDocument, List<Int>, Boolean) -> Unit,
+    onUpdatePin: (ScannedDocument, String?) -> Unit,
+    onOpenShareSheet: (ScannedDocument) -> Unit,
+    onExportWord: (ScannedDocument) -> Unit,
+    onExportExcel: (ScannedDocument) -> Unit,
+    onSaveToGallery: (ScannedDocument) -> Unit,
+    onExportLongImage: (ScannedDocument) -> Unit,
+    onSaveToDownloads: (ScannedDocument) -> Unit,
+    onDeleteDocument: (ScannedDocument) -> Unit
 ) {
+    val s = LocalAppStrings.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var pages by remember(document.id) { mutableStateOf<List<Bitmap>>(emptyList()) }
-    var isLoadingPages by remember(document.id) { mutableStateOf(true) }
+    var pages by remember(document.id, document.pdfPath) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var isLoadingPages by remember(document.id, document.pdfPath) { mutableStateOf(true) }
+
+    var showMoreSheet by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
+    var showWatermarkDialog by remember { mutableStateOf(false) }
+    var showPageEditorDialog by remember { mutableStateOf(false) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var showTagsDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameInput by remember(document.name) { mutableStateOf(document.name) }
 
     var isExtractingText by remember { mutableStateOf(false) }
     var extractedText by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(document.id, document.pdfPath) {
+    LaunchedEffect(document.id, document.pdfPath, document.pageCount) {
         isLoadingPages = true
         val loaded = withContext(Dispatchers.IO) {
             PdfTools.renderPdfPages(File(document.pdfPath), maxWidth = 1100)
@@ -97,7 +144,7 @@ fun PdfViewerScreen(
         isLoadingPages = false
     }
 
-    DisposableEffect(document.id) {
+    DisposableEffect(document.id, document.pdfPath) {
         onDispose {
             pages.forEach { if (!it.isRecycled) it.recycle() }
         }
@@ -107,89 +154,62 @@ fun PdfViewerScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = document.name,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .clickable { renameInput = document.name; showRenameDialog = true }
                         )
-                        Text(
-                            text = "${document.pageCount} صفحة • ${PdfTools.formatFileSize(document.fileSizeBytes)} • بدون علامة مائية",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        IconButton(onClick = { renameInput = document.name; showRenameDialog = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Edit, contentDescription = s.rename, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Surface(
+                            onClick = { showTagsDialog = true },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = if (document.tags.isEmpty()) "${s.tagsLabel} +" else "#${document.tags.first()} +",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "رجوع")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = {
-                            PdfTools.sharePdf(context, File(document.pdfPath), document.name)
-                        }
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = "مشاركة PDF")
+                    IconButton(onClick = { showMoreSheet = true }) {
+                        Icon(Icons.Default.MoreVert, contentDescription = null)
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
         },
         bottomBar = {
+            // CamScanner 5-button viewer bottom bar: Add, Edit, Share, To Word, Sign
             BottomAppBar(
                 containerColor = MaterialTheme.colorScheme.surface,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                isExtractingText = true
-                                val text = OcrHelper.extractTextFromPdf(File(document.pdfPath))
-                                isExtractingText = false
-                                extractedText = text.ifBlank {
-                                    "لم يتم العثور على نص لاتيني/أرقام واضح في المستند. (دعم OCR للنص العربي الكامل قادم في التحديث القادم!)."
-                                }
-                            }
-                        },
-                        enabled = !isExtractingText
-                    ) {
-                        if (isExtractingText) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.TextFields, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("استخراج نص")
-                    }
-
-                    OutlinedButton(
-                        onClick = { showSignatureDialog = true }
-                    ) {
-                        Icon(Icons.Default.Draw, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("توقيع")
-                    }
-
-                    Button(
-                        onClick = {
-                            PdfTools.sharePdf(context, File(document.pdfPath), document.name)
-                        }
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("مشاركة")
-                    }
+                    ViewerBottomAction(Icons.Default.AddAPhoto, s.add) { onAddPagesFromCamera(document) }
+                    ViewerBottomAction(Icons.Default.Edit, s.edit) { showPageEditorDialog = true }
+                    ViewerBottomAction(Icons.Default.Share, s.share, tint = MaterialTheme.colorScheme.primary) { onOpenShareSheet(document) }
+                    ViewerBottomAction(Icons.Default.Description, s.toWord) { onExportWord(document) }
+                    ViewerBottomAction(Icons.Default.Draw, s.sign) { showSignatureDialog = true }
                 }
             }
         }
@@ -198,20 +218,11 @@ fun PdfViewerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .background(MaterialTheme.colorScheme.background)
         ) {
             when {
-                isLoadingPages -> {
-                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                }
-
-                pages.isEmpty() -> {
-                    Text(
-                        text = "تعذّر عرض صفحات هذا المستند.",
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                }
-
+                isLoadingPages -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                pages.isEmpty() -> Text(s.errorGeneric, modifier = Modifier.align(Alignment.Center))
                 else -> {
                     LazyColumn(
                         contentPadding = PaddingValues(16.dp),
@@ -221,23 +232,48 @@ fun PdfViewerScreen(
                             Card(
                                 shape = RoundedCornerShape(12.dp),
                                 elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                colors = CardDefaults.cardColors(containerColor = Color.White)
                             ) {
-                                Column {
+                                Box {
                                     Image(
                                         bitmap = bitmap.asImageBitmap(),
-                                        contentDescription = "صفحة ${index + 1}",
+                                        contentDescription = "${index + 1}/${pages.size}",
                                         contentScale = ContentScale.FillWidth,
                                         modifier = Modifier.fillMaxWidth()
                                     )
-                                    Text(
-                                        text = "صفحة ${index + 1} من ${pages.size}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Surface(
+                                        color = Color.Black.copy(alpha = 0.6f),
+                                        shape = RoundedCornerShape(6.dp),
                                         modifier = Modifier
-                                            .align(Alignment.CenterHorizontally)
-                                            .padding(vertical = 8.dp)
-                                    )
+                                            .align(Alignment.TopStart)
+                                            .padding(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "${index + 1}/${pages.size}",
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // "+ Add" dashed card below the last page (exact match to Screenshot 7!)
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(74.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                                    .clickable { onAddPagesFromCamera(document) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(s.add, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
@@ -247,66 +283,265 @@ fun PdfViewerScreen(
         }
     }
 
-    if (showSignatureDialog) {
-        SignatureDialog(
-            onDismiss = { showSignatureDialog = false },
-            onSignatureConfirmed = { sigBitmap ->
-                showSignatureDialog = false
-                // يضع التوقيع على آخر صفحة من المستند (حيث مكان التوقيع عادةً)
-                val targetPage = (pages.size - 1).coerceAtLeast(0)
-                onSignDocument(document, sigBitmap, targetPage)
+    // CamScanner-style More Bottom Sheet (Screenshot 6!)
+    if (showMoreSheet) {
+        ModalBottomSheet(onDismissRequest = { showMoreSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+            ) {
+                Text(document.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Top 2x3 quick action grid
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    SheetGridAction(Icons.Default.Image, Color(0xFF06B6D4), s.importImages, Modifier.weight(1f)) {
+                        showMoreSheet = false; onAddPagesFromGallery(document)
+                    }
+                    SheetGridAction(Icons.Default.PictureAsPdf, Color(0xFFEF4444), s.editPdf, Modifier.weight(1f)) {
+                        showMoreSheet = false; showPageEditorDialog = true
+                    }
+                    SheetGridAction(Icons.Default.Description, Color(0xFF2563EB), s.toWord, Modifier.weight(1f)) {
+                        showMoreSheet = false; onExportWord(document)
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    SheetGridAction(Icons.Default.Print, Color(0xFF14B8A6), s.print, Modifier.weight(1f)) {
+                        showMoreSheet = false; PdfTools.printPdf(context, File(document.pdfPath), document.name)
+                    }
+                    SheetGridAction(Icons.Default.PhotoLibrary, Color(0xFF10B981), s.saveToGallery, Modifier.weight(1f)) {
+                        showMoreSheet = false; onSaveToGallery(document)
+                    }
+                    SheetGridAction(Icons.Default.ViewDay, Color(0xFF0EA5E9), s.pdfToLongImage, Modifier.weight(1f)) {
+                        showMoreSheet = false; onExportLongImage(document)
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp))
+
+                SheetListRow(Icons.Default.TextFields, s.extractText) {
+                    showMoreSheet = false
+                    scope.launch {
+                        isExtractingText = true
+                        val text = OcrHelper.extractTextFromPdf(File(document.pdfPath))
+                        isExtractingText = false
+                        extractedText = text.ifBlank { s.ocrEmpty }
+                    }
+                }
+                SheetListRow(Icons.Default.TableChart, s.toExcel) {
+                    showMoreSheet = false; onExportExcel(document)
+                }
+                SheetListRow(Icons.AutoMirrored.Filled.BrandingWatermark, s.addWatermark) {
+                    showMoreSheet = false; showWatermarkDialog = true
+                }
+                SheetListRow(Icons.Default.Lock, if (document.isLocked) s.unlockDoc else s.lockDoc) {
+                    showMoreSheet = false; showPinDialog = true
+                }
+                SheetListRow(Icons.Default.Download, s.saveToDownloads) {
+                    showMoreSheet = false; onSaveToDownloads(document)
+                }
+                SheetListRow(Icons.Default.Edit, s.rename) {
+                    showMoreSheet = false; renameInput = document.name; showRenameDialog = true
+                }
+                SheetListRow(Icons.Default.Delete, s.delete, tint = MaterialTheme.colorScheme.error) {
+                    showMoreSheet = false; onDeleteDocument(document)
+                }
             }
+        }
+    }
+
+    if (isExtractingText) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(s.extractText) },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Text("OCR...")
+                }
+            },
+            confirmButton = {}
         )
     }
 
     extractedText?.let { text ->
         AlertDialog(
             onDismissRequest = { extractedText = null },
-            title = { Text("النص المستخرج (OCR)") },
+            title = { Text(s.ocrTitle) },
             text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(260.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = text,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                Column(modifier = Modifier.fillMaxWidth().height(260.dp).verticalScroll(rememberScrollState())) {
+                    Text(text, style = MaterialTheme.typography.bodyMedium)
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("BestScan OCR", text))
-                        Toast.makeText(context, "تم نسخ النص بنجاح", Toast.LENGTH_SHORT).show()
-                    }
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Button(onClick = {
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("BestScan OCR", text))
+                    Toast.makeText(context, s.copiedSuccess, Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("نسخ")
+                    Text(s.copy)
                 }
             },
             dismissButton = {
                 Row {
-                    TextButton(
-                        onClick = {
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, text)
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "مشاركة النص"))
+                    TextButton(onClick = {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, text)
                         }
-                    ) {
-                        Text("مشاركة")
-                    }
-                    TextButton(onClick = { extractedText = null }) {
-                        Text("إغلاق")
-                    }
+                        context.startActivity(Intent.createChooser(send, s.share))
+                    }) { Text(s.share) }
+                    TextButton(onClick = { extractedText = null }) { Text(s.close) }
                 }
             }
         )
+    }
+
+    if (showSignatureDialog) {
+        SignatureDialog(
+            onDismiss = { showSignatureDialog = false },
+            onSignatureConfirmed = { bmp ->
+                showSignatureDialog = false
+                onSignDocument(document, bmp, (pages.size - 1).coerceAtLeast(0))
+            }
+        )
+    }
+
+    if (showWatermarkDialog) {
+        WatermarkDialog(
+            onDismiss = { showWatermarkDialog = false },
+            onApply = { wm ->
+                showWatermarkDialog = false
+                onApplyWatermark(document, wm)
+            }
+        )
+    }
+
+    if (showPageEditorDialog) {
+        PageEditorDialog(
+            pageCount = pages.size.coerceAtLeast(1),
+            onDismiss = { showPageEditorDialog = false },
+            onSaveOrder = { newOrder ->
+                showPageEditorDialog = false
+                onSavePageOrder(document, newOrder, false)
+            },
+            onExtractPages = { picked ->
+                showPageEditorDialog = false
+                onSavePageOrder(document, picked, true)
+            }
+        )
+    }
+
+    if (showPinDialog) {
+        PinDialog(
+            isSettingNewPin = true,
+            isCurrentlyLocked = document.isLocked,
+            onDismiss = { showPinDialog = false },
+            onSuccess = { newPin ->
+                showPinDialog = false
+                onUpdatePin(document, newPin)
+            }
+        )
+    }
+
+    if (showTagsDialog) {
+        TagsDialog(
+            currentTags = document.tags,
+            onDismiss = { showTagsDialog = false },
+            onSaveTags = { tags ->
+                showTagsDialog = false
+                onUpdateTags(document, tags)
+            }
+        )
+    }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text(s.renameTitle) },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text(s.newNameLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (renameInput.isNotBlank()) onRenameDocument(document, renameInput)
+                    showRenameDialog = false
+                }) { Text(s.save) }
+            },
+            dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text(s.cancel) } }
+        )
+    }
+}
+
+@Composable
+private fun ViewerBottomAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, color = tint)
+    }
+}
+
+@Composable
+private fun SheetGridAction(
+    icon: ImageVector,
+    tint: Color,
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(30.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun SheetListRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = tint)
     }
 }

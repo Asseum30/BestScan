@@ -1,8 +1,8 @@
 package com.bestscan.app.model
 
 /**
- * قالب بيانات المستند الممسوح ضوئياً (نفس data class الذي تعلمناه في الدرس 3!)
- * يحفظ كل المعلومات التي نعرضها في الشاشة الرئيسية لتطبيق BestScan.
+ * قالب بيانات المستند الممسوح ضوئياً (ScannedDocument data class).
+ * يدعم المجلدات والوسوم وقفل الحماية برمز PIN.
  */
 data class ScannedDocument(
     val id: String,
@@ -11,6 +11,18 @@ data class ScannedDocument(
     val thumbnailPath: String?,
     val pageCount: Int,
     val createdAt: Long,
-    val scanMode: String = "مستند",
-    val fileSizeBytes: Long = 0L
+    val scanMode: String = "PDF",
+    val fileSizeBytes: Long = 0L,
+    val folderId: String? = null,
+    val tags: List<String> = emptyList(),
+    val pinCode: String? = null
+) {
+    val isLocked: Boolean
+        get() = !pinCode.isNullOrBlank()
+}
+
+data class DocumentFolder(
+    val id: String,
+    val name: String,
+    val createdAt: Long
 )

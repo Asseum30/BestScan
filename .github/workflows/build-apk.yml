@@ -30,28 +30,26 @@ jobs:
         run: ./gradlew assembleDebug --no-daemon
 
       - name: Prepare APK file
-        run: cp app/build/outputs/apk/debug/app-debug.apk BestScan-v1.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk BestScan-v2.0.0.apk
 
       - name: Upload APK as Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: BestScan-APK
-          path: BestScan-v1.0.0.apk
+          name: BestScan-APK-v2.0.0
+          path: BestScan-v2.0.0.apk
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: "BestScan v1.0.0 (Android APK)"
+          tag_name: v2.0.0
+          name: "BestScan v2.0.0 (Android APK)"
           body: |
-            ## BestScan v1.0.0 — ماسح المستندات الاحترافي المجاني
+            ## BestScan v2.0.0 — Free Android Document Scanner
 
-            - مسح ذكي للمستندات بالكاميرا أو المعرض مع قص تلقائي للحواف وتصحيح الميلان وإزالة الظلال
-            - فلاتر احترافية (ألوان، أبيض وأسود، تحسين سحري)
-            - تصدير PDF عالي الجودة **بدون علامة مائية**
-            - وضع **بطاقة الهوية 2×1** (الوجهان في صفحة A4 واحدة)
-            - **توقيع إلكتروني** باللمس على أي مستند PDF
-            - **دمج عدة ملفات PDF** في ملف واحد
-            - **استخراج النصوص (OCR)** محلياً بدون إنترنت
-          files: BestScan-v1.0.0.apk
+            **What's New in v2.0.0:**
+            - **6 Languages** (Arabic, English, French, German, Spanish, Turkish) with instant switching & automatic RTL/LTR
+            - **4-Tab Pro UI** (`Home`, `Files`, `Tools`, `Me`) with Dark & Light mode
+            - **Smart Share Sheet:** Share via WhatsApp, Messenger, Bluetooth, Telegram & Email as PDF, JPG Images, Long Image, Word (`.docx`), Excel (`.csv`), or Save to Downloads/Gallery
+            - **20+ Offline Tools:** Import Images/PDFs, Folders & Tags, Add Pages, Reorder/Extract PDF Pages, Custom Watermark, E-Signature, Merge PDFs, Collage, Timestamp Scan, PIN Lock, Print, and QR/Barcode Scanner
+          files: BestScan-v2.0.0.apk
           make_latest: true

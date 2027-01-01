@@ -9,55 +9,70 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.AppThemeMode
+import com.bestscan.app.i18n.LocalAppStrings
+import com.bestscan.app.i18n.stringsFor
 
-private val TealPrimary = Color(0xFF0F766E)
-private val TealLight = Color(0xFF14B8A6)
-private val TealContainer = Color(0xFFCCFBF1)
-private val SlateDark = Color(0xFF0F172A)
-private val SurfaceLight = Color(0xFFF8FAFC)
+private val EmeraldPrimary = Color(0xFF10B981)
+private val EmeraldDarkPrimary = Color(0xFF0F766E)
+private val DarkBg = Color(0xFF121212)
+private val DarkSurface = Color(0xFF1E1E1E)
+private val DarkSurfaceVariant = Color(0xFF282828)
 
 private val LightColors = lightColorScheme(
-    primary = TealPrimary,
+    primary = EmeraldDarkPrimary,
     onPrimary = Color.White,
-    primaryContainer = TealContainer,
+    primaryContainer = Color(0xFFCCFBF1),
     onPrimaryContainer = Color(0xFF134E4A),
     secondary = Color(0xFF0284C7),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFE0F2FE),
     onSecondaryContainer = Color(0xFF0C4A6E),
-    background = SurfaceLight,
-    onBackground = SlateDark,
+    background = Color(0xFFF8FAFC),
+    onBackground = Color(0xFF0F172A),
     surface = Color.White,
-    onSurface = SlateDark,
+    onSurface = Color(0xFF0F172A),
     surfaceVariant = Color(0xFFF1F5F9),
     onSurfaceVariant = Color(0xFF475569)
 )
 
 private val DarkColors = darkColorScheme(
-    primary = TealLight,
+    primary = EmeraldPrimary,
     onPrimary = Color(0xFF042F2E),
-    primaryContainer = Color(0xFF115E59),
-    onPrimaryContainer = TealContainer,
+    primaryContainer = Color(0xFF164E4A),
+    onPrimaryContainer = Color(0xFFCCFBF1),
     secondary = Color(0xFF38BDF8),
     onSecondary = Color(0xFF082F49),
     secondaryContainer = Color(0xFF075985),
     onSecondaryContainer = Color(0xFFE0F2FE),
-    background = Color(0xFF0B1120),
+    background = DarkBg,
     onBackground = Color(0xFFF8FAFC),
-    surface = Color(0xFF111827),
+    surface = DarkSurface,
     onSurface = Color(0xFFF1F5F9),
-    surfaceVariant = Color(0xFF1E293B),
-    onSurfaceVariant = Color(0xFF94A3B8)
+    surfaceVariant = DarkSurfaceVariant,
+    onSurfaceVariant = Color(0xFF9CA3AF)
 )
 
 @Composable
 fun BestScanTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    language: AppLanguage,
+    themeMode: AppThemeMode,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColors else LightColors
+    val isDark = when (themeMode) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+    }
+    val colorScheme = if (isDark) DarkColors else LightColors
+    val layoutDirection = if (language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+    val strings = stringsFor(language)
 
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+    CompositionLocalProvider(
+        LocalLayoutDirection provides layoutDirection,
+        LocalAppStrings provides strings
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             content = content
