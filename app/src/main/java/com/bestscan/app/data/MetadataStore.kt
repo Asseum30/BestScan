@@ -10,20 +10,29 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.UUID
 
 class StorageCorruptedException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 sealed class StorageReadResult<out T> {
     data class Success<T>(val data: T, val recoveredFromBackup: Boolean = false) : StorageReadResult<T>()
     data class Corrupted(val fileName: String, val cause: Throwable) : StorageReadResult<Nothing>()
+    data class WriteFailed(
+        val fileName: String,
+        val cause: Throwable,
+        val isLowStorage: Boolean = false
+    ) : StorageReadResult<Nothing>()
 }
 
 /**
  * Crash-safe, concurrency-safe JSON store for BestScan metadata and folders:
  * - Serializes all read/write/modify operations with a Kotlin Mutex.
- * - Uses atomic temp-file + fsync + rename writes, keeping a verified `.bak` backup.
- * - Automatically recovers from `.bak` if the primary file is damaged.
+ * - Uses atomic temp-file + fsync + safe rename writes, keeping a verified `.bak` backup.
+ * - Automatically recovers from `.bak` if primary is missing or damaged WITHOUT overwriting
+ *   the valid `.bak` with corrupted primary data (supports repeated consecutive recoveries).
+ * - Validates restored temp files before swapping over primary.
  * - Refuses to overwrite primary/backup files if both fail to parse, preventing total data loss.
+ * - Returns [StorageReadResult.WriteFailed] on storage I/O failures without losing existing data.
  */
 class MetadataStore(private val baseDir: File) {
 
@@ -57,10 +66,25 @@ class MetadataStore(private val baseDir: File) {
         }
         when (val loaded = readDocumentsLocked()) {
             is StorageReadResult.Corrupted -> loaded
+            is StorageReadResult.WriteFailed -> loaded
             is StorageReadResult.Success -> {
                 val updated = transform(loaded.data).sortedByDescending { it.createdAt }
-                writeAtomicallyWithBackup(metadataFile, metadataBackup, serializeDocuments(updated))
-                StorageReadResult.Success(updated, loaded.recoveredFromBackup)
+                val serialized = serializeDocuments(updated)
+                try {
+                    val primaryValidForBackup = !loaded.recoveredFromBackup && isValidJsonArray(metadataFile)
+                    if (primaryValidForBackup) {
+                        writeAtomicallyWithBackup(metadataFile, metadataBackup, serialized)
+                    } else {
+                        writeAtomicallyOnly(metadataFile, serialized) { parseDocuments(it) }
+                    }
+                    StorageReadResult.Success(updated, loaded.recoveredFromBackup)
+                } catch (e: IOException) {
+                    StorageReadResult.WriteFailed(
+                        fileName = metadataFile.name,
+                        cause = e,
+                        isLowStorage = isLowStorageError(e)
+                    )
+                }
             }
         }
     }
@@ -80,10 +104,25 @@ class MetadataStore(private val baseDir: File) {
         }
         when (val loaded = readFoldersLocked()) {
             is StorageReadResult.Corrupted -> loaded
+            is StorageReadResult.WriteFailed -> loaded
             is StorageReadResult.Success -> {
                 val updated = transform(loaded.data).sortedByDescending { it.createdAt }
-                writeAtomicallyWithBackup(foldersFile, foldersBackup, serializeFolders(updated))
-                StorageReadResult.Success(updated, loaded.recoveredFromBackup)
+                val serialized = serializeFolders(updated)
+                try {
+                    val primaryValidForBackup = !loaded.recoveredFromBackup && isValidJsonArray(foldersFile)
+                    if (primaryValidForBackup) {
+                        writeAtomicallyWithBackup(foldersFile, foldersBackup, serialized)
+                    } else {
+                        writeAtomicallyOnly(foldersFile, serialized) { parseFolders(it) }
+                    }
+                    StorageReadResult.Success(updated, loaded.recoveredFromBackup)
+                } catch (e: IOException) {
+                    StorageReadResult.WriteFailed(
+                        fileName = foldersFile.name,
+                        cause = e,
+                        isLowStorage = isLowStorageError(e)
+                    )
+                }
             }
         }
     }
@@ -97,20 +136,31 @@ class MetadataStore(private val baseDir: File) {
                 isMetadataCorrupted = true
                 rawResult
             }
+            is StorageReadResult.WriteFailed -> rawResult
             is StorageReadResult.Success -> {
                 isMetadataCorrupted = false
                 val (docs, migratedLegacyPin) = rawResult.data
                 val sorted = docs.sortedByDescending { it.createdAt }
+                val serialized = serializeDocuments(sorted)
                 if (migratedLegacyPin) {
-                    // Write hashed metadata atomically first, then remove .bak so no plaintext pinCode remains on disk
-                    writeAtomicallyOnly(metadataFile, serializeDocuments(sorted))
-                    deleteBackupArtifacts(metadataBackup)
+                    // Write hashed metadata atomically and verify it first, then remove .bak so no plaintext pinCode remains.
+                    try {
+                        writeAtomicallyOnly(metadataFile, serialized) { parseDocuments(it) }
+                        deleteBackupArtifacts(metadataBackup)
+                    } catch (_: IOException) {
+                        // Leave existing files untouched so migration can safely retry on next read.
+                    }
                 } else {
                     if (rawResult.recoveredFromBackup) {
-                        writeAtomicallyWithBackup(metadataFile, metadataBackup, serializeDocuments(sorted))
+                        // Restore ONLY primary from verified backup — NEVER overwrite the valid backup with corrupted primary.
+                        try {
+                            writeAtomicallyOnly(metadataFile, serialized) { parseDocuments(it) }
+                        } catch (_: IOException) {
+                            // Interrupted/failed recovery write: preserve the last known-good backup for future recovery.
+                        }
                     }
                     // Scrub any pre-existing backup left over from an earlier migration containing plaintext pinCode
-                    if (backupContainsLegacyPlainPin(metadataBackup)) {
+                    if (backupContainsLegacyPlainPin(metadataBackup) && isValidJsonArray(metadataFile)) {
                         deleteBackupArtifacts(metadataBackup)
                     }
                 }
@@ -128,11 +178,17 @@ class MetadataStore(private val baseDir: File) {
                 isFoldersCorrupted = true
                 rawResult
             }
+            is StorageReadResult.WriteFailed -> rawResult
             is StorageReadResult.Success -> {
                 isFoldersCorrupted = false
                 val sorted = rawResult.data.sortedByDescending { it.createdAt }
                 if (rawResult.recoveredFromBackup) {
-                    writeAtomicallyWithBackup(foldersFile, foldersBackup, serializeFolders(sorted))
+                    // Restore ONLY primary from verified backup — preserve the last known-good backup.
+                    try {
+                        writeAtomicallyOnly(foldersFile, serializeFolders(sorted)) { parseFolders(it) }
+                    } catch (_: IOException) {
+                        // Interrupted/failed recovery write: keep backup intact for subsequent recovery.
+                    }
                 }
                 StorageReadResult.Success(sorted, rawResult.recoveredFromBackup)
             }
@@ -152,8 +208,8 @@ class MetadataStore(private val baseDir: File) {
         if (primary.exists()) {
             try {
                 return StorageReadResult.Success(parser(primary.readText(Charsets.UTF_8)), recoveredFromBackup = false)
-            } catch (t: Throwable) {
-                primaryError = t
+            } catch (e: Exception) {
+                primaryError = e
             }
         }
 
@@ -161,7 +217,7 @@ class MetadataStore(private val baseDir: File) {
             try {
                 val parsed = parser(backup.readText(Charsets.UTF_8))
                 return StorageReadResult.Success(parsed, recoveredFromBackup = true)
-            } catch (backupError: Throwable) {
+            } catch (backupError: Exception) {
                 return StorageReadResult.Corrupted(primary.name, primaryError ?: backupError)
             }
         }
@@ -172,35 +228,82 @@ class MetadataStore(private val baseDir: File) {
         )
     }
 
-    private fun writeAtomicallyWithBackup(target: File, backup: File, content: String) {
-        if (!baseDir.exists()) baseDir.mkdirs()
-
-        // 1. Snapshot current valid primary into backup atomically before modifying primary
-        if (target.exists() && target.length() > 0L) {
-            val bakTmp = File(baseDir, "${backup.name}.tmp")
-            writeAndSync(bakTmp, target.readBytes())
-            replaceAtomically(bakTmp, backup)
+    private fun isValidJsonArray(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() == 0L) return false
+        return try {
+            JSONArray(file.readText(Charsets.UTF_8))
+            true
+        } catch (_: Exception) {
+            false
         }
-
-        // 2. Write new content to temp file, fsync, then atomically replace target
-        writeAtomicallyOnly(target, content)
     }
 
-    private fun writeAtomicallyOnly(target: File, content: String) {
-        if (!baseDir.exists()) baseDir.mkdirs()
+    private fun writeAtomicallyWithBackup(target: File, backup: File, content: String) {
+        if (!baseDir.exists() && !baseDir.mkdirs()) {
+            throw IOException("Cannot create metadata directory ${baseDir.absolutePath}")
+        }
+
+        // 1. Write and fsync new primary to temp file FIRST, so if disk is full or temp fails,
+        //    we have not even touched the existing valid primary or backup.
         val tmp = File(baseDir, "${target.name}.tmp")
-        writeAndSync(tmp, content.toByteArray(Charsets.UTF_8))
-        replaceAtomically(tmp, target)
+        try {
+            writeAndSync(tmp, content.toByteArray(Charsets.UTF_8))
+            // Validate newly written content before touching primary or backup
+            JSONArray(tmp.readText(Charsets.UTF_8))
+
+            // 2. Snapshot current valid primary into backup atomically before swapping primary
+            if (target.exists() && target.isFile && target.length() > 0L && isValidJsonArray(target)) {
+                val bakTmp = File(baseDir, "${backup.name}.tmp")
+                try {
+                    writeAndSync(bakTmp, target.readBytes())
+                    replaceAtomically(bakTmp, backup)
+                } finally {
+                    if (bakTmp.exists() && bakTmp.isFile) runCatching { bakTmp.delete() }
+                }
+            }
+
+            // 3. Atomically replace primary with validated temp file
+            replaceAtomically(tmp, target)
+        } finally {
+            if (tmp.exists() && tmp.isFile) runCatching { tmp.delete() }
+        }
+    }
+
+    private fun writeAtomicallyOnly(
+        target: File,
+        content: String,
+        validator: ((String) -> Unit)? = null
+    ) {
+        if (!baseDir.exists() && !baseDir.mkdirs()) {
+            throw IOException("Cannot create metadata directory ${baseDir.absolutePath}")
+        }
+        val tmp = File(baseDir, "${target.name}.tmp")
+        try {
+            writeAndSync(tmp, content.toByteArray(Charsets.UTF_8))
+            val written = tmp.readText(Charsets.UTF_8)
+            if (validator != null) {
+                validator(written)
+            } else {
+                JSONArray(written)
+            }
+            replaceAtomically(tmp, target)
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException("Validation failed for ${target.name}", e)
+        } finally {
+            if (tmp.exists() && tmp.isFile) runCatching { tmp.delete() }
+        }
     }
 
     private fun deleteBackupArtifacts(backup: File) {
-        runCatching { if (backup.exists()) backup.delete() }
+        runCatching { if (backup.exists() && backup.isFile) backup.delete() }
         val bakTmp = File(baseDir, "${backup.name}.tmp")
-        runCatching { if (bakTmp.exists()) bakTmp.delete() }
+        runCatching { if (bakTmp.exists() && bakTmp.isFile) bakTmp.delete() }
     }
 
     private fun backupContainsLegacyPlainPin(backup: File): Boolean {
-        if (!backup.exists()) return false
+        if (!backup.exists() || !backup.isFile) return false
         return runCatching {
             val raw = backup.readText(Charsets.UTF_8)
             val array = JSONArray(raw)
@@ -221,14 +324,23 @@ class MetadataStore(private val baseDir: File) {
     }
 
     private fun replaceAtomically(source: File, destination: File) {
+        if (source.renameTo(destination)) return
+
+        // Safe fallback: preserve existing destination via temporary backup before moving source into place
+        val swapBackup = File(baseDir, "${destination.name}.${UUID.randomUUID().toString().take(8)}.orig.tmp")
+        if (destination.exists()) {
+            if (!destination.renameTo(swapBackup)) {
+                throw IOException("Failed to preserve ${destination.name} before replacement")
+            }
+        }
         if (!source.renameTo(destination)) {
-            // Fallback on filesystems where renameTo fails over an existing file
-            if (destination.exists() && !destination.delete()) {
-                throw IOException("Failed to replace ${destination.name}")
+            if (swapBackup.exists()) {
+                swapBackup.renameTo(destination)
             }
-            if (!source.renameTo(destination)) {
-                throw IOException("Failed to rename ${source.name} to ${destination.name}")
-            }
+            throw IOException("Failed to rename ${source.name} to ${destination.name}")
+        }
+        if (swapBackup.exists()) {
+            runCatching { swapBackup.delete() }
         }
     }
 
@@ -328,5 +440,23 @@ class MetadataStore(private val baseDir: File) {
             )
         }
         return array.toString()
+    }
+
+    companion object {
+        fun isLowStorageError(error: Throwable?): Boolean {
+            var current = error
+            while (current != null) {
+                val msg = current.message?.lowercase().orEmpty()
+                if (msg.contains("enospc") ||
+                    msg.contains("no space left") ||
+                    msg.contains("disk full") ||
+                    msg.contains("insufficient storage")
+                ) {
+                    return true
+                }
+                current = current.cause
+            }
+            return false
+        }
     }
 }
