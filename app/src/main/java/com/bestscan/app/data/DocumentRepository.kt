@@ -32,10 +32,14 @@ class DocumentRepository(private val context: Context) {
         }
 
     private val store: MetadataStore by lazy { MetadataStore(docsDir) }
-    private val pinCrypto: PinCryptoCoordinator by lazy { PinCryptoCoordinator(store, DocumentCrypto) }
+    private val pinCrypto: PinCryptoCoordinator by lazy { PinCryptoCoordinator(store, DocumentCrypto, docsDir) }
 
     val hasCorruptedMetadata: Boolean
         get() = store.isMetadataCorrupted || store.isFoldersCorrupted
+
+    @Volatile
+    var failedMigrationDocIds: Set<String> = emptySet()
+        private set
 
     private fun uniqueFileStamp(): String {
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -61,28 +65,36 @@ class DocumentRepository(private val context: Context) {
     }
 
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
+        pinCrypto.reconcileInterruptedTransactions()
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
-                // Safe migration: encrypt any legacy locked documents & thumbnails that are still plaintext
-                res.data.forEach { doc ->
-                    if (doc.isLocked) {
-                        encryptFilesIfLocked(
-                            pdfFile = File(doc.pdfPath),
-                            thumbFile = doc.thumbnailPath?.let { File(it) },
-                            isLocked = true
-                        )
-                    }
-                }
+                val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
+                failedMigrationDocIds = report.failedDocIds.toSet()
                 res.data
             }
-            is StorageReadResult.Corrupted -> emptyList()
+            is StorageReadResult.Corrupted,
+            is StorageReadResult.WriteFailed -> emptyList()
+        }
+    }
+
+    suspend fun retryLegacyEncryptionMigration(): LegacyMigrationReport = withContext(Dispatchers.IO) {
+        pinCrypto.reconcileInterruptedTransactions()
+        when (val res = store.readDocuments()) {
+            is StorageReadResult.Success -> {
+                val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
+                failedMigrationDocIds = report.failedDocIds.toSet()
+                report
+            }
+            is StorageReadResult.Corrupted,
+            is StorageReadResult.WriteFailed -> LegacyMigrationReport(failedDocIds = failedMigrationDocIds.toList())
         }
     }
 
     suspend fun loadFolders(): List<DocumentFolder> = withContext(Dispatchers.IO) {
         when (val res = store.readFolders()) {
             is StorageReadResult.Success -> res.data
-            is StorageReadResult.Corrupted -> emptyList()
+            is StorageReadResult.Corrupted,
+            is StorageReadResult.WriteFailed -> emptyList()
         }
     }
 
@@ -90,7 +102,8 @@ class DocumentRepository(private val context: Context) {
         val folder = DocumentFolder(UUID.randomUUID().toString(), name.trim(), System.currentTimeMillis())
         when (val res = store.mutateFolders { listOf(folder) + it }) {
             is StorageReadResult.Success -> res.data
-            is StorageReadResult.Corrupted -> emptyList()
+            is StorageReadResult.Corrupted,
+            is StorageReadResult.WriteFailed -> loadFolders()
         }
     }
 
@@ -228,41 +241,48 @@ class DocumentRepository(private val context: Context) {
         doc: ScannedDocument,
         newImageUris: List<Uri>
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val stamp = uniqueFileStamp()
-        val newPdf = File(docsDir, "BestScan_Updated_$stamp.pdf")
-        val totalPages = withReadablePdf(doc) { readablePdf ->
-            PdfTools.appendImagesToPdf(context, readablePdf, newImageUris, newPdf)
-        }
-        if (totalPages == 0 || !newPdf.exists()) return@withContext null
+        pinCrypto.withDocumentLock(doc.id) {
+            val latestDoc = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.find { it.id == doc.id } ?: return@withDocumentLock null
+            val stamp = uniqueFileStamp()
+            val newPdf = File(docsDir, "BestScan_Updated_$stamp.pdf")
+            val totalPages = withReadablePdf(latestDoc) { readablePdf ->
+                PdfTools.appendImagesToPdf(context, readablePdf, newImageUris, newPdf)
+            }
+            if (totalPages == 0 || !newPdf.exists()) {
+                runCatching { newPdf.delete() }
+                return@withDocumentLock null
+            }
 
-        val newThumbFile = File(docsDir, "thumb_${doc.id}_$stamp.jpg")
-        val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
-        if (doc.isLocked) {
-            val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
-            if (!encrypted) {
+            val newThumbFile = File(docsDir, "thumb_${latestDoc.id}_$stamp.jpg")
+            val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
+            if (latestDoc.isLocked) {
+                val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
+                if (!encrypted) {
+                    newPdf.delete()
+                    if (hasThumb) newThumbFile.delete()
+                    return@withDocumentLock null
+                }
+            }
+
+            val updatedDoc = latestDoc.copy(
+                pdfPath = newPdf.absolutePath,
+                thumbnailPath = if (hasThumb) newThumbFile.absolutePath else latestDoc.thumbnailPath,
+                pageCount = totalPages,
+                fileSizeBytes = newPdf.length()
+            )
+            val res = store.mutateDocuments { list -> list.map { if (it.id == latestDoc.id) updatedDoc else it } }
+            if (res is StorageReadResult.Success) {
+                File(latestDoc.pdfPath).delete()
+                if (hasThumb && latestDoc.thumbnailPath != null && latestDoc.thumbnailPath != newThumbFile.absolutePath) {
+                    File(latestDoc.thumbnailPath).delete()
+                }
+                updatedDoc
+            } else {
                 newPdf.delete()
                 if (hasThumb) newThumbFile.delete()
-                return@withContext null
+                null
             }
-        }
-
-        val updatedDoc = doc.copy(
-            pdfPath = newPdf.absolutePath,
-            thumbnailPath = if (hasThumb) newThumbFile.absolutePath else doc.thumbnailPath,
-            pageCount = totalPages,
-            fileSizeBytes = newPdf.length()
-        )
-        val res = store.mutateDocuments { list -> list.map { if (it.id == doc.id) updatedDoc else it } }
-        if (res is StorageReadResult.Success) {
-            File(doc.pdfPath).delete()
-            if (hasThumb && doc.thumbnailPath != null && doc.thumbnailPath != newThumbFile.absolutePath) {
-                File(doc.thumbnailPath).delete()
-            }
-            updatedDoc
-        } else {
-            newPdf.delete()
-            if (hasThumb) newThumbFile.delete()
-            null
         }
     }
 
@@ -271,40 +291,54 @@ class DocumentRepository(private val context: Context) {
         signatureBitmap: Bitmap,
         targetPageIndex: Int
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val stamp = uniqueFileStamp()
-        val pdfFile = File(docsDir, "BestScan_Signed_$stamp.pdf")
-        val count = withReadablePdf(sourceDoc) { readablePdf ->
-            PdfTools.applySignatureToPdf(readablePdf, signatureBitmap, targetPageIndex, pdfFile)
+        pinCrypto.withDocumentLock(sourceDoc.id) {
+            val latestSource = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.find { it.id == sourceDoc.id } ?: sourceDoc
+            val stamp = uniqueFileStamp()
+            val pdfFile = File(docsDir, "BestScan_Signed_$stamp.pdf")
+            val count = withReadablePdf(latestSource) { readablePdf ->
+                PdfTools.applySignatureToPdf(readablePdf, signatureBitmap, targetPageIndex, pdfFile)
+            }
+            if (count == 0) {
+                runCatching { pdfFile.delete() }
+                return@withDocumentLock null
+            }
+            insertDocument(
+                name = "${latestSource.name} (Signed)",
+                pdfFile = pdfFile,
+                pageCount = count,
+                scanMode = "Signed",
+                folderId = latestSource.folderId,
+                pinHash = LockPolicy.inheritedPinHash(listOf(latestSource))
+            )
         }
-        if (count == 0) return@withContext null
-        insertDocument(
-            name = "${sourceDoc.name} (Signed)",
-            pdfFile = pdfFile,
-            pageCount = count,
-            scanMode = "Signed",
-            folderId = sourceDoc.folderId,
-            pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
-        )
     }
 
     suspend fun saveWatermarkedDocument(
         sourceDoc: ScannedDocument,
         watermarkText: String
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val stamp = uniqueFileStamp()
-        val pdfFile = File(docsDir, "BestScan_WM_$stamp.pdf")
-        val count = withReadablePdf(sourceDoc) { readablePdf ->
-            PdfTools.applyWatermarkToPdf(readablePdf, watermarkText, pdfFile)
+        pinCrypto.withDocumentLock(sourceDoc.id) {
+            val latestSource = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.find { it.id == sourceDoc.id } ?: sourceDoc
+            val stamp = uniqueFileStamp()
+            val pdfFile = File(docsDir, "BestScan_WM_$stamp.pdf")
+            val count = withReadablePdf(latestSource) { readablePdf ->
+                PdfTools.applyWatermarkToPdf(readablePdf, watermarkText, pdfFile)
+            }
+            if (count == 0) {
+                runCatching { pdfFile.delete() }
+                return@withDocumentLock null
+            }
+            insertDocument(
+                name = "${latestSource.name} (WM)",
+                pdfFile = pdfFile,
+                pageCount = count,
+                scanMode = "Watermark",
+                folderId = latestSource.folderId,
+                pinHash = LockPolicy.inheritedPinHash(listOf(latestSource))
+            )
         }
-        if (count == 0) return@withContext null
-        insertDocument(
-            name = "${sourceDoc.name} (WM)",
-            pdfFile = pdfFile,
-            pageCount = count,
-            scanMode = "Watermark",
-            folderId = sourceDoc.folderId,
-            pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
-        )
     }
 
     suspend fun saveEditedPagesDocument(
@@ -312,50 +346,57 @@ class DocumentRepository(private val context: Context) {
         pageIndices: List<Int>,
         asNewCopy: Boolean
     ): ScannedDocument? = withContext(Dispatchers.IO) {
-        val stamp = uniqueFileStamp()
-        val newPdf = File(docsDir, "BestScan_Pages_$stamp.pdf")
-        val count = withReadablePdf(sourceDoc) { readablePdf ->
-            PdfTools.rebuildPdfWithPageOrder(readablePdf, pageIndices, newPdf)
-        }
-        if (count == 0) return@withContext null
+        pinCrypto.withDocumentLock(sourceDoc.id) {
+            val latestSource = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.find { it.id == sourceDoc.id } ?: return@withDocumentLock null
+            val stamp = uniqueFileStamp()
+            val newPdf = File(docsDir, "BestScan_Pages_$stamp.pdf")
+            val count = withReadablePdf(latestSource) { readablePdf ->
+                PdfTools.rebuildPdfWithPageOrder(readablePdf, pageIndices, newPdf)
+            }
+            if (count == 0) {
+                runCatching { newPdf.delete() }
+                return@withDocumentLock null
+            }
 
-        if (asNewCopy) {
-            insertDocument(
-                name = "${sourceDoc.name} (Extracted)",
-                pdfFile = newPdf,
-                pageCount = count,
-                scanMode = "Extracted",
-                folderId = sourceDoc.folderId,
-                pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
-            )
-        } else {
-            val newThumbFile = File(docsDir, "thumb_${sourceDoc.id}_$stamp.jpg")
-            val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
-            if (sourceDoc.isLocked) {
-                val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
-                if (!encrypted) {
+            if (asNewCopy) {
+                insertDocument(
+                    name = "${latestSource.name} (Extracted)",
+                    pdfFile = newPdf,
+                    pageCount = count,
+                    scanMode = "Extracted",
+                    folderId = latestSource.folderId,
+                    pinHash = LockPolicy.inheritedPinHash(listOf(latestSource))
+                )
+            } else {
+                val newThumbFile = File(docsDir, "thumb_${latestSource.id}_$stamp.jpg")
+                val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
+                if (latestSource.isLocked) {
+                    val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
+                    if (!encrypted) {
+                        newPdf.delete()
+                        if (hasThumb) newThumbFile.delete()
+                        return@withDocumentLock null
+                    }
+                }
+                val updated = latestSource.copy(
+                    pdfPath = newPdf.absolutePath,
+                    thumbnailPath = if (hasThumb) newThumbFile.absolutePath else latestSource.thumbnailPath,
+                    pageCount = count,
+                    fileSizeBytes = newPdf.length()
+                )
+                val res = store.mutateDocuments { list -> list.map { if (it.id == latestSource.id) updated else it } }
+                if (res is StorageReadResult.Success) {
+                    File(latestSource.pdfPath).delete()
+                    if (hasThumb && latestSource.thumbnailPath != null && latestSource.thumbnailPath != newThumbFile.absolutePath) {
+                        File(latestSource.thumbnailPath).delete()
+                    }
+                    updated
+                } else {
                     newPdf.delete()
                     if (hasThumb) newThumbFile.delete()
-                    return@withContext null
+                    null
                 }
-            }
-            val updated = sourceDoc.copy(
-                pdfPath = newPdf.absolutePath,
-                thumbnailPath = if (hasThumb) newThumbFile.absolutePath else sourceDoc.thumbnailPath,
-                pageCount = count,
-                fileSizeBytes = newPdf.length()
-            )
-            val res = store.mutateDocuments { list -> list.map { if (it.id == sourceDoc.id) updated else it } }
-            if (res is StorageReadResult.Success) {
-                File(sourceDoc.pdfPath).delete()
-                if (hasThumb && sourceDoc.thumbnailPath != null && sourceDoc.thumbnailPath != newThumbFile.absolutePath) {
-                    File(sourceDoc.thumbnailPath).delete()
-                }
-                updated
-            } else {
-                newPdf.delete()
-                if (hasThumb) newThumbFile.delete()
-                null
             }
         }
     }
@@ -365,51 +406,65 @@ class DocumentRepository(private val context: Context) {
         mergedName: String
     ): ScannedDocument? = withContext(Dispatchers.IO) {
         if (docsToMerge.size < 2) return@withContext null
-        val stamp = uniqueFileStamp()
-        val pdfFile = File(docsDir, "BestScan_Merged_$stamp.pdf")
-        val tempDecrypted = mutableListOf<File>()
-        try {
-            val readableFiles = docsToMerge.map { doc ->
-                val (file, isTemp) = DocumentCrypto.prepareReadableFile(context, File(doc.pdfPath), "pdf")
-                if (isTemp) tempDecrypted.add(file)
-                file
+        pinCrypto.withDocumentLocks(docsToMerge.map { it.id }) {
+            val freshById = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.associateBy { it.id }.orEmpty()
+            val latestDocs = docsToMerge.map { freshById[it.id] ?: it }
+            val stamp = uniqueFileStamp()
+            val pdfFile = File(docsDir, "BestScan_Merged_$stamp.pdf")
+            val tempDecrypted = mutableListOf<File>()
+            try {
+                val readableFiles = latestDocs.map { doc ->
+                    val (file, isTemp) = DocumentCrypto.prepareReadableFile(context, File(doc.pdfPath), "pdf")
+                    if (isTemp) tempDecrypted.add(file)
+                    file
+                }
+                val totalPages = PdfTools.mergePdfFiles(readableFiles, pdfFile)
+                if (totalPages == 0) {
+                    runCatching { pdfFile.delete() }
+                    return@withDocumentLocks null
+                }
+                insertDocument(
+                    name = mergedName.ifBlank { "Merged ${displayStamp()}" },
+                    pdfFile = pdfFile,
+                    pageCount = totalPages,
+                    scanMode = "Merged",
+                    pinHash = LockPolicy.inheritedPinHash(latestDocs)
+                )
+            } finally {
+                tempDecrypted.forEach { runCatching { it.delete() } }
             }
-            val totalPages = PdfTools.mergePdfFiles(readableFiles, pdfFile)
-            if (totalPages == 0) return@withContext null
-            insertDocument(
-                name = mergedName.ifBlank { "Merged ${displayStamp()}" },
-                pdfFile = pdfFile,
-                pageCount = totalPages,
-                scanMode = "Merged",
-                pinHash = LockPolicy.inheritedPinHash(docsToMerge)
-            )
-        } finally {
-            tempDecrypted.forEach { runCatching { it.delete() } }
         }
     }
 
     suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val res = store.mutateDocuments { list ->
-                list.map { if (it.id == id) it.copy(name = newName.trim()) else it }
+            pinCrypto.withDocumentLock(id) {
+                val res = store.mutateDocuments { list ->
+                    list.map { if (it.id == id) it.copy(name = newName.trim()) else it }
+                }
+                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
             }
-            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun moveDocumentsToFolder(ids: Set<String>, folderId: String?): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val res = store.mutateDocuments { list ->
-                list.map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
+            pinCrypto.withDocumentLocks(ids) {
+                val res = store.mutateDocuments { list ->
+                    list.map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
+                }
+                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
             }
-            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun updateDocumentTags(id: String, tags: List<String>): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            val res = store.mutateDocuments { list ->
-                list.map { if (it.id == id) it.copy(tags = tags) else it }
+            pinCrypto.withDocumentLock(id) {
+                val res = store.mutateDocuments { list ->
+                    list.map { if (it.id == id) it.copy(tags = tags) else it }
+                }
+                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
             }
-            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
     suspend fun updateDocumentPin(id: String, rawPin: String?): PinUpdateResult =
@@ -419,19 +474,22 @@ class DocumentRepository(private val context: Context) {
 
     suspend fun deleteDocuments(ids: Set<String>): List<ScannedDocument> =
         withContext(Dispatchers.IO) {
-            var toDelete: List<ScannedDocument> = emptyList()
-            val res = store.mutateDocuments { list ->
-                toDelete = list.filter { ids.contains(it.id) }
-                list.filterNot { ids.contains(it.id) }
-            }
-            if (res is StorageReadResult.Success) {
-                toDelete.forEach { target ->
-                    File(target.pdfPath).delete()
-                    target.thumbnailPath?.let { File(it).delete() }
+            pinCrypto.withDocumentLocks(ids) {
+                var toDelete: List<ScannedDocument> = emptyList()
+                val res = store.mutateDocuments { list ->
+                    toDelete = list.filter { ids.contains(it.id) }
+                    list.filterNot { ids.contains(it.id) }
                 }
-                res.data
-            } else {
-                loadDocuments()
+                if (res is StorageReadResult.Success) {
+                    toDelete.forEach { target ->
+                        File(target.pdfPath).delete()
+                        target.thumbnailPath?.let { File(it).delete() }
+                    }
+                    failedMigrationDocIds = failedMigrationDocIds - ids
+                    res.data
+                } else {
+                    loadDocuments()
+                }
             }
         }
 }
