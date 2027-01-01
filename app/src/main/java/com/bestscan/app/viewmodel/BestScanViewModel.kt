@@ -50,6 +50,8 @@ data class BestScanUiState(
     val folders: List<DocumentFolder> = emptyList(),
     val selectedTab: Int = 0,
     val activeDocumentId: String? = null,
+    val sessionUnlockedDocIds: Set<String> = emptySet(),
+    val libraryLoaded: Boolean = false,
     val isBusy: Boolean = false,
     val language: AppLanguage = AppLanguage.AR,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
@@ -62,6 +64,8 @@ data class BestScanUiState(
 /**
  * ViewModel holding BestScan UI state and persisting in-flight scan/import/viewer context
  * in SavedStateHandle so screen rotation and OS process death never lose user workflow state.
+ * Session unlock grants ([BestScanUiState.sessionUnlockedDocIds]) are strictly in-memory so
+ * process death and returning from background always re-require the PIN for locked documents.
  */
 class BestScanViewModel(
     application: Application,
@@ -144,6 +148,7 @@ class BestScanViewModel(
                 it.copy(
                     documents = docs,
                     folders = folders,
+                    libraryLoaded = true,
                     metadataCorrupted = repository.hasCorruptedMetadata
                 )
             }
@@ -155,9 +160,31 @@ class BestScanViewModel(
         _uiState.update { it.copy(selectedTab = tab) }
     }
 
-    fun openActiveDocument(doc: ScannedDocument?) {
+    fun markUnlockedForSession(docId: String) {
+        _uiState.update { it.copy(sessionUnlockedDocIds = it.sessionUnlockedDocIds + docId) }
+    }
+
+    fun revokeSessionUnlock(docId: String) {
+        _uiState.update { it.copy(sessionUnlockedDocIds = it.sessionUnlockedDocIds - docId) }
+    }
+
+    fun clearSessionUnlocks() {
+        _uiState.update { it.copy(sessionUnlockedDocIds = emptySet()) }
+    }
+
+    fun openActiveDocument(doc: ScannedDocument?, markSessionUnlocked: Boolean = false) {
         savedStateHandle[KEY_ACTIVE_DOC_ID] = doc?.id
-        _uiState.update { it.copy(activeDocumentId = doc?.id) }
+        _uiState.update { state ->
+            val updatedUnlocked = if (doc != null && markSessionUnlocked) {
+                state.sessionUnlockedDocIds + doc.id
+            } else {
+                state.sessionUnlockedDocIds
+            }
+            state.copy(
+                activeDocumentId = doc?.id,
+                sessionUnlockedDocIds = updatedUnlocked
+            )
+        }
     }
 
     fun setLanguage(language: AppLanguage) {
@@ -298,7 +325,17 @@ class BestScanViewModel(
     ) = runBusy {
         when (val result = repository.updateDocumentPin(id, rawPin)) {
             is PinUpdateResult.Success -> {
-                _uiState.update { it.copy(documents = result.documents) }
+                _uiState.update { state ->
+                    val updatedUnlocked = when {
+                        result.pinRemoved -> state.sessionUnlockedDocIds - id
+                        state.activeDocumentId == id -> state.sessionUnlockedDocIds + id
+                        else -> state.sessionUnlockedDocIds - id
+                    }
+                    state.copy(
+                        documents = result.documents,
+                        sessionUnlockedDocIds = updatedUnlocked
+                    )
+                }
                 onDone(result.pinRemoved)
             }
             is PinUpdateResult.Failure -> {
@@ -333,7 +370,8 @@ class BestScanViewModel(
                 if (activeRemoved) savedStateHandle[KEY_ACTIVE_DOC_ID] = null
                 state.copy(
                     documents = docs,
-                    activeDocumentId = if (activeRemoved) null else state.activeDocumentId
+                    activeDocumentId = if (activeRemoved) null else state.activeDocumentId,
+                    sessionUnlockedDocIds = state.sessionUnlockedDocIds - ids
                 )
             }
         }
@@ -350,7 +388,7 @@ class BestScanViewModel(
         _uiState.update { it.copy(documents = repository.loadDocuments()) }
         when (res) {
             is OperationResult.Success -> {
-                openActiveDocument(res.value)
+                openActiveDocument(res.value, markSessionUnlocked = true)
                 onSuccess(res.value)
             }
             is OperationResult.Failure -> onError(res.kind)
@@ -367,7 +405,7 @@ class BestScanViewModel(
         _uiState.update { it.copy(documents = repository.loadDocuments()) }
         when (res) {
             is OperationResult.Success -> {
-                openActiveDocument(res.value)
+                openActiveDocument(res.value, markSessionUnlocked = true)
                 onSuccess(res.value)
             }
             is OperationResult.Failure -> onError(res.kind)
@@ -385,7 +423,7 @@ class BestScanViewModel(
         _uiState.update { it.copy(documents = repository.loadDocuments()) }
         when (res) {
             is OperationResult.Success -> {
-                openActiveDocument(res.value)
+                openActiveDocument(res.value, markSessionUnlocked = true)
                 onSuccess(res.value)
             }
             is OperationResult.Failure -> onError(res.kind)
@@ -402,7 +440,7 @@ class BestScanViewModel(
         _uiState.update { it.copy(documents = repository.loadDocuments()) }
         when (res) {
             is OperationResult.Success -> {
-                openActiveDocument(res.value)
+                openActiveDocument(res.value, markSessionUnlocked = true)
                 onSuccess(res.value)
             }
             is OperationResult.Failure -> onError(res.kind)

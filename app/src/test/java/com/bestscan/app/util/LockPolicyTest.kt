@@ -51,4 +51,34 @@ class LockPolicyTest {
         assertEquals(hash, LockPolicy.inheritedPinHash(listOf(lockedDoc)))
         assertEquals(hash, LockPolicy.inheritedPinHash(listOf(unlockedDoc, lockedDoc)))
     }
+
+    @Test
+    fun restoredLockedDocumentAndDialogs_requirePinWhenSessionGrantsEmpty() {
+        val hash = PinManager.hashPin("2468", iterations = 2_000)
+        val unlocked = fakeDoc("u1")
+        val lockedViewer = fakeDoc("l1", hash)
+        val lockedShareSheet = fakeDoc("l2", hash)
+
+        // Fresh process / post-background state: sessionUnlockedDocIds is empty
+        val emptySession = emptySet<String>()
+        assertTrue(LockPolicy.isAuthorizedInSession(unlocked, emptySession))
+        assertFalse(LockPolicy.isAuthorizedInSession(lockedViewer, emptySession))
+        assertTrue(LockPolicy.needsSessionReauth(lockedViewer, emptySession))
+        assertFalse(LockPolicy.needsSessionReauth(unlocked, emptySession))
+
+        val toReauth = LockPolicy.unauthorizedLockedDocs(
+            candidates = listOf(unlocked, lockedViewer, lockedShareSheet, lockedViewer, null),
+            sessionUnlockedDocIds = emptySession
+        )
+        assertEquals(listOf("l1", "l2"), toReauth.map { it.id })
+
+        // Once l1 is verified in current foreground session, only l2 remains unauthorized
+        val partialSession = setOf("l1")
+        assertTrue(LockPolicy.isAuthorizedInSession(lockedViewer, partialSession))
+        assertFalse(LockPolicy.isAuthorizedInSession(lockedShareSheet, partialSession))
+        assertEquals(
+            listOf("l2"),
+            LockPolicy.unauthorizedLockedDocs(listOf(lockedViewer, lockedShareSheet), partialSession).map { it.id }
+        )
+    }
 }

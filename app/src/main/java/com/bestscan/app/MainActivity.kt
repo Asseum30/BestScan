@@ -52,6 +52,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,6 +64,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bestscan.app.domain.OperationErrorKind
 import com.bestscan.app.i18n.LocalAppStrings
@@ -122,7 +125,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun BestScanAppHost(
-    activity: Activity,
+    activity: ComponentActivity,
     vm: BestScanViewModel
 ) {
     val s = LocalAppStrings.current
@@ -138,8 +141,31 @@ private fun BestScanAppHost(
     var docForPageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForPinSetupId by rememberSaveable { mutableStateOf<String?>(null) }
     var quickOcrResult by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickOcrSourceDocId by rememberSaveable { mutableStateOf<String?>(null) }
     var qrResultValue by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingLockChallenge by remember { mutableStateOf<PendingLockChallenge?>(null) }
+    var isInForeground by remember {
+        mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
+    // Clear in-memory session unlock grants whenever the app goes to background (not on rotation).
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isInForeground = true
+                Lifecycle.Event.ON_STOP -> {
+                    isInForeground = false
+                    if (!activity.isChangingConfigurations) {
+                        pendingLockChallenge = null
+                        vm.clearSessionUnlocks()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
 
     fun showError(kind: OperationErrorKind) {
         val msg = when (kind) {
@@ -157,17 +183,25 @@ private fun BestScanAppHost(
         }
     }
 
-    fun requireAllUnlocked(targetDocs: List<ScannedDocument>, onAuthorized: () -> Unit) {
+    fun requireAllUnlocked(
+        targetDocs: List<ScannedDocument>,
+        onDismissed: () -> Unit = {},
+        onAuthorized: () -> Unit
+    ) {
         val locked = LockPolicy.lockedDocumentsIn(targetDocs)
         if (locked.isEmpty()) {
             onAuthorized()
         } else {
-            pendingLockChallenge = PendingLockChallenge(locked, onAuthorized)
+            pendingLockChallenge = PendingLockChallenge(locked, onAuthorized, onDismissed)
         }
     }
 
-    fun requireUnlocked(doc: ScannedDocument, onAuthorized: (ScannedDocument) -> Unit) {
-        requireAllUnlocked(listOf(doc)) { onAuthorized(doc) }
+    fun requireUnlocked(
+        doc: ScannedDocument,
+        onDismissed: () -> Unit = {},
+        onAuthorized: (ScannedDocument) -> Unit
+    ) {
+        requireAllUnlocked(listOf(doc), onDismissed = onDismissed) { onAuthorized(doc) }
     }
 
     fun getFileDisplayName(uri: Uri): String? = runCatching {
@@ -216,7 +250,11 @@ private fun BestScanAppHost(
         vm.pendingStorageAction = null
         vm.pendingStorageDocId = null
         if (granted && action != null && doc != null) {
-            executeStorageExport(action, doc)
+            if (LockPolicy.isAuthorizedInSession(doc, state.sessionUnlockedDocIds)) {
+                executeStorageExport(action, doc)
+            } else {
+                requireUnlocked(doc) { executeStorageExport(action, it) }
+            }
         } else if (!granted) {
             scope.launch { snackbarHostState.showSnackbar(s.errorPermissionDenied) }
         }
@@ -346,7 +384,10 @@ private fun BestScanAppHost(
             when (action) {
                 ToolAction.EXTRACT_TEXT -> vm.extractOcr(
                     doc = authorized,
-                    onSuccess = { text -> quickOcrResult = text.ifBlank { s.ocrEmpty } },
+                    onSuccess = { text ->
+                        quickOcrSourceDocId = authorized.id
+                        quickOcrResult = text.ifBlank { s.ocrEmpty }
+                    },
                     onError = ::showError
                 )
                 ToolAction.TO_WORD -> exportWordAndShare(authorized)
@@ -361,7 +402,7 @@ private fun BestScanAppHost(
                         showError(OperationErrorKind.NO_APP_TO_HANDLE)
                     }
                 }
-                else -> vm.openActiveDocument(authorized)
+                else -> vm.openActiveDocument(authorized, markSessionUnlocked = true)
             }
         }
     }
@@ -397,11 +438,57 @@ private fun BestScanAppHost(
         }
     }
 
-    val currentDoc = state.activeDocument
-    if (currentDoc != null) {
+    val activeDoc = state.activeDocument
+    val shareDoc = vm.findDocumentById(shareSheetDocId)
+    val watermarkDoc = vm.findDocumentById(docForWatermarkId)
+    val signatureDoc = vm.findDocumentById(docForSignatureId)
+    val pageEditorDoc = vm.findDocumentById(docForPageEditorId)
+    val ocrSourceDoc = vm.findDocumentById(quickOcrSourceDocId)
+
+    val unauthorizedRestoredDocs = remember(
+        activeDoc,
+        shareDoc,
+        watermarkDoc,
+        signatureDoc,
+        pageEditorDoc,
+        ocrSourceDoc,
+        state.sessionUnlockedDocIds
+    ) {
+        LockPolicy.unauthorizedLockedDocs(
+            candidates = listOf(activeDoc, shareDoc, watermarkDoc, signatureDoc, pageEditorDoc, ocrSourceDoc),
+            sessionUnlockedDocIds = state.sessionUnlockedDocIds
+        )
+    }
+
+    LaunchedEffect(unauthorizedRestoredDocs, pendingLockChallenge, isInForeground) {
+        if (isInForeground && pendingLockChallenge == null && unauthorizedRestoredDocs.isNotEmpty()) {
+            val idsToClearOnCancel = unauthorizedRestoredDocs.map { it.id }.toSet()
+            pendingLockChallenge = PendingLockChallenge(
+                remainingLockedDocs = unauthorizedRestoredDocs,
+                onAllUnlocked = { /* Each verified doc is added to sessionUnlockedDocIds in PinDialog.onSuccess */ },
+                onDismissed = {
+                    if (state.activeDocumentId in idsToClearOnCancel) vm.openActiveDocument(null)
+                    if (shareSheetDocId in idsToClearOnCancel) shareSheetDocId = null
+                    if (docForWatermarkId in idsToClearOnCancel) docForWatermarkId = null
+                    if (docForSignatureId in idsToClearOnCancel) docForSignatureId = null
+                    if (docForPageEditorId in idsToClearOnCancel) docForPageEditorId = null
+                    if (quickOcrSourceDocId in idsToClearOnCancel) {
+                        quickOcrResult = null
+                        quickOcrSourceDocId = null
+                    }
+                }
+            )
+        }
+    }
+
+    val authorizedActiveDoc = activeDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }
+    if (authorizedActiveDoc != null) {
         PdfViewerScreen(
-            document = currentDoc,
-            onBack = { vm.openActiveDocument(null) },
+            document = authorizedActiveDoc,
+            onBack = {
+                vm.openActiveDocument(null)
+                vm.revokeSessionUnlock(authorizedActiveDoc.id)
+            },
             onAddPagesFromCamera = { launchDocumentScanner(ScanModeRequest.APPEND_TO_DOC, it) },
             onAddPagesFromGallery = {
                 vm.targetDocIdForAppend = it.id
@@ -520,9 +607,11 @@ private fun BestScanAppHost(
                             onScanIdCard = { handleToolAction(ToolAction.ID_CARDS) },
                             onQuickOcr = { handleToolAction(ToolAction.EXTRACT_TEXT) },
                             onScanQr = { handleToolAction(ToolAction.SCAN_QR) },
-                            onOpenDocument = { doc -> requireUnlocked(doc) { vm.openActiveDocument(it) } },
+                            onOpenDocument = { doc ->
+                                requireUnlocked(doc) { vm.openActiveDocument(it, markSessionUnlocked = true) }
+                            },
                             onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDocId = it.id } },
-                            onExportWord = { doc -> requireUnlocked(doc, ::exportWordAndShare) }
+                            onExportWord = { doc -> requireUnlocked(doc, onAuthorized = ::exportWordAndShare) }
                         )
 
                         1 -> FilesTab(
@@ -531,7 +620,9 @@ private fun BestScanAppHost(
                             onImportFiles = { handleToolAction(ToolAction.IMPORT_FILES) },
                             onImportImages = { handleToolAction(ToolAction.IMPORT_IMAGES) },
                             onCreateFolder = vm::createFolder,
-                            onOpenDocument = { doc -> requireUnlocked(doc) { vm.openActiveDocument(it) } },
+                            onOpenDocument = { doc ->
+                                requireUnlocked(doc) { vm.openActiveDocument(it, markSessionUnlocked = true) }
+                            },
                             onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDocId = it.id } },
                             onRenameDocument = { doc, newName ->
                                 requireUnlocked(doc) { vm.renameDocument(it.id, newName) }
@@ -572,7 +663,7 @@ private fun BestScanAppHost(
         }
     }
 
-    vm.findDocumentById(shareSheetDocId)?.let { doc ->
+    shareDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
         SmartShareBottomSheet(
             document = doc,
             onDismiss = { shareSheetDocId = null },
@@ -606,8 +697,12 @@ private fun BestScanAppHost(
             isSettingNewPin = false,
             storedPinHash = docToVerify.pinHash,
             documentName = docToVerify.name,
-            onDismiss = { pendingLockChallenge = null },
+            onDismiss = {
+                pendingLockChallenge = null
+                challenge.onDismissed()
+            },
             onSuccess = {
+                vm.markUnlockedForSession(docToVerify.id)
                 val next = challenge.advanceOrFinish()
                 pendingLockChallenge = next
                 if (next == null) challenge.onAllUnlocked()
@@ -630,7 +725,7 @@ private fun BestScanAppHost(
         }
     }
 
-    vm.findDocumentById(docForWatermarkId)?.let { doc ->
+    watermarkDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
         WatermarkDialog(
             onDismiss = { docForWatermarkId = null },
             onApply = { wm ->
@@ -645,7 +740,7 @@ private fun BestScanAppHost(
         )
     }
 
-    vm.findDocumentById(docForSignatureId)?.let { doc ->
+    signatureDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
         SignatureDialog(
             onDismiss = { docForSignatureId = null },
             onSignatureConfirmed = { bmp ->
@@ -661,7 +756,7 @@ private fun BestScanAppHost(
         )
     }
 
-    vm.findDocumentById(docForPageEditorId)?.let { doc ->
+    pageEditorDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
         PageEditorDialog(
             pageCount = doc.pageCount.coerceAtLeast(1),
             onDismiss = { docForPageEditorId = null },
@@ -709,9 +804,17 @@ private fun BestScanAppHost(
         )
     }
 
-    quickOcrResult?.let { text ->
+    val canDisplayQuickOcr = quickOcrResult != null && (
+        quickOcrSourceDocId == null ||
+            (state.libraryLoaded && LockPolicy.isAuthorizedInSession(ocrSourceDoc, state.sessionUnlockedDocIds))
+    )
+    if (canDisplayQuickOcr) {
+        val text = quickOcrResult!!
         AlertDialog(
-            onDismissRequest = { quickOcrResult = null },
+            onDismissRequest = {
+                quickOcrResult = null
+                quickOcrSourceDocId = null
+            },
             title = { Text(s.ocrTitle) },
             text = {
                 Column(
@@ -745,7 +848,10 @@ private fun BestScanAppHost(
                             showError(OperationErrorKind.NO_APP_TO_HANDLE)
                         }
                     }) { Text(s.share) }
-                    TextButton(onClick = { quickOcrResult = null }) { Text(s.close) }
+                    TextButton(onClick = {
+                        quickOcrResult = null
+                        quickOcrSourceDocId = null
+                    }) { Text(s.close) }
                 }
             }
         )
