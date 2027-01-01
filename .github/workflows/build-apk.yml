@@ -16,7 +16,74 @@ on:
 permissions: {}
 
 jobs:
-  build:
+  # 1. Pull Request & Push Validation (runs completely WITHOUT signing secrets)
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Unit Tests, Lint, Debug/AndroidTest & Unsigned R8 Release Compilation
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest assembleRelease --no-daemon
+
+  # 2. Real Android Emulator Instrumentation Tests (Android Keystore + Compose UI Lock Tests)
+  instrumentation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Enable KVM group permissions for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Instrumentation Tests on Android Emulator (API 34)
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: ./gradlew connectedDebugAndroidTest --no-daemon
+
+  # 3. Trusted Signed Release APK Build (ONLY on main push or explicit workflow_dispatch; NEVER on PRs)
+  sign-release:
+    needs: [ validate ]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -26,13 +93,13 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate Gradle Wrapper JAR
-        uses: gradle/actions/wrapper-validation@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -41,10 +108,7 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run Unit Tests, Lint, and Instrumentation Test Compile
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebugAndroidTest --no-daemon
-
-      - name: Decode PKCS12 Release Keystore
+      - name: Decode Permanent PKCS12 Release Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -81,35 +145,36 @@ jobs:
           "$APKSIGNER" verify --verbose "$APK_OUT"
 
       - name: Upload Signed Release APK Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BestScan-v${{ steps.meta.outputs.version }}-release-apk
           path: ${{ steps.meta.outputs.apk_name }}
 
+  # 4. Publish GitHub Release (explicit workflow_dispatch confirmation only)
   release:
-    needs: build
+    needs: [ sign-release, instrumentation ]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download Signed Release APK Artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: BestScan-v${{ needs.build.outputs.version }}-release-apk
+          name: BestScan-v${{ needs.sign-release.outputs.version }}-release-apk
 
       - name: Publish Direct Download Release (explicit confirmation only)
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: v${{ needs.build.outputs.version }}
-          name: "BestScan v${{ needs.build.outputs.version }} (Signed Release APK)"
+          tag_name: v${{ needs.sign-release.outputs.version }}
+          name: "BestScan v${{ needs.sign-release.outputs.version }} (Signed Release APK)"
           body: |
-            ## BestScan v${{ needs.build.outputs.version }} — Signed Release APK
+            ## BestScan v${{ needs.sign-release.outputs.version }} — Signed Release APK
 
             > **Important Upgrade Notice / تنبيه مهم قبل التحديث:**
             > If you previously installed `v1.0.0` or `v2.0.0` (which were signed with ephemeral debug keys), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
             > **Please export/back up all your scanned documents first** (Share PDF / Save to Downloads) before uninstalling `v1.0.0` or `v2.0.0`. All future updates after this release will install smoothly in place without uninstalling.
             >
             > **تنبيه لمستخدمي الإصدارين `v1.0.0` و `v2.0.0`:** لأن الإصدارين السابقين كانا موقّعين بمفاتيح تطوير مؤقتة، يتطلب التحديث لهذا الإصدار الموقّع رسمياً **حذف النسخة القديمة وتثبيت هذه النسخة لمرة واحدة فقط**. **يُرجى تصدير/حفظ جميع مستنداتك المهمة أولاً** (مشاركة PDF أو حفظ في التنزيلات) قبل حذف `v1.0.0` أو `v2.0.0`؛ وبعد ذلك ستُثبّت جميع التحديثات المستقبلية فوقها مباشرة بدون حذف.
-          files: ${{ needs.build.outputs.apk_name }}
+          files: ${{ needs.sign-release.outputs.apk_name }}
           make_latest: true
