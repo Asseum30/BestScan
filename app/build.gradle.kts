@@ -96,6 +96,9 @@ dependencies {
     // PdfBox-Android (Lossless PDF merge, reorder, extract, append, overlay with true A4 595x842pt)
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
+    // Tesseract4Android (Offline Arabic OCR using bundled tessdata_fast/ara.traineddata)
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
+
     // Coroutines for smooth background PDF & OCR processing
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")

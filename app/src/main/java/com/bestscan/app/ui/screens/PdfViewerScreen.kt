@@ -290,9 +290,19 @@ fun PdfViewerScreen(
                     showMoreSheet = false
                     scope.launch {
                         isExtractingText = true
-                        val text = OcrHelper.extractTextFromPdf(File(document.pdfPath))
-                        isExtractingText = false
-                        extractedText = text.ifBlank { s.ocrEmpty }
+                        try {
+                            val preferArabic = java.util.Locale.getDefault().language == "ar" || s.navHome == "الرئيسية"
+                            val text = OcrHelper.extractTextFromPdf(
+                                context = context,
+                                pdfFile = File(document.pdfPath),
+                                preferArabic = preferArabic
+                            )
+                            extractedText = text.ifBlank { s.ocrEmpty }
+                        } catch (_: Exception) {
+                            extractedText = s.errorGeneric
+                        } finally {
+                            isExtractingText = false
+                        }
                     }
                 }
                 SheetListRow(Icons.Default.TableChart, s.toExcel) {

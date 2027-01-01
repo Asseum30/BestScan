@@ -332,54 +332,87 @@ private fun BestScanApp(
     fun exportWordAndShare(doc: ScannedDocument) {
         scope.launch {
             isBusy = true
-            val text = OcrHelper.extractTextFromPdf(File(doc.pdfPath))
-            val docx = withContext(Dispatchers.IO) {
-                PdfTools.createWordDocx(activity, doc.name, text)
+            try {
+                val text = OcrHelper.extractTextFromPdf(
+                    context = activity,
+                    pdfFile = File(doc.pdfPath),
+                    preferArabic = language == AppLanguage.AR
+                )
+                val docx = withContext(Dispatchers.IO) {
+                    PdfTools.createWordDocx(activity, doc.name, text, emptyFallback = s.ocrEmpty)
+                }
+                if (!PdfTools.shareFile(
+                        activity,
+                        docx,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "${doc.name}.docx"
+                    )
+                ) {
+                    snackbarHostState.showSnackbar(s.errorGeneric)
+                }
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar(s.errorGeneric)
+            } finally {
+                isBusy = false
             }
-            isBusy = false
-            PdfTools.shareFile(
-                activity,
-                docx,
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                "${doc.name}.docx"
-            )
         }
     }
 
     fun exportExcelAndShare(doc: ScannedDocument) {
         scope.launch {
             isBusy = true
-            val text = OcrHelper.extractTextFromPdf(File(doc.pdfPath))
-            val csv = withContext(Dispatchers.IO) {
-                PdfTools.createExcelCsv(activity, doc.name, text)
+            try {
+                val text = OcrHelper.extractTextFromPdf(
+                    context = activity,
+                    pdfFile = File(doc.pdfPath),
+                    preferArabic = language == AppLanguage.AR
+                )
+                val csv = withContext(Dispatchers.IO) {
+                    PdfTools.createExcelCsv(activity, doc.name, text)
+                }
+                if (!PdfTools.shareFile(activity, csv, "text/csv", "${doc.name}.csv")) {
+                    snackbarHostState.showSnackbar(s.errorGeneric)
+                }
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar(s.errorGeneric)
+            } finally {
+                isBusy = false
             }
-            isBusy = false
-            PdfTools.shareFile(activity, csv, "text/csv", "${doc.name}.csv")
         }
     }
 
     fun saveDocToGallery(doc: ScannedDocument) {
         scope.launch {
             isBusy = true
-            val count = withContext(Dispatchers.IO) {
-                PdfTools.exportPdfToGalleryImages(activity, File(doc.pdfPath), doc.name)
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    PdfTools.exportPdfToGalleryImages(activity, File(doc.pdfPath), doc.name)
+                }
+                snackbarHostState.showSnackbar(if (count > 0) s.gallerySavedSuccess else s.errorGeneric)
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar(s.errorGeneric)
+            } finally {
+                isBusy = false
             }
-            isBusy = false
-            snackbarHostState.showSnackbar(if (count > 0) s.gallerySavedSuccess else s.errorGeneric)
         }
     }
 
     fun exportLongImageAndShare(doc: ScannedDocument) {
         scope.launch {
             isBusy = true
-            val file = withContext(Dispatchers.IO) {
-                PdfTools.exportPdfToLongImage(activity, File(doc.pdfPath), doc.name, saveToGallery = true)
-            }
-            isBusy = false
-            if (file != null) {
-                PdfTools.shareFile(activity, file, "image/jpeg", "${doc.name}_long.jpg")
-            } else {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    PdfTools.exportPdfToLongImage(activity, File(doc.pdfPath), doc.name, saveToGallery = true)
+                }
+                if (file != null) {
+                    PdfTools.shareFile(activity, file, "image/jpeg", "${doc.name}_long.jpg")
+                } else {
+                    snackbarHostState.showSnackbar(s.errorGeneric)
+                }
+            } catch (_: Exception) {
                 snackbarHostState.showSnackbar(s.errorGeneric)
+            } finally {
+                isBusy = false
             }
         }
     }
@@ -387,11 +420,16 @@ private fun BestScanApp(
     fun saveDocToDownloads(doc: ScannedDocument) {
         scope.launch {
             isBusy = true
-            val ok = withContext(Dispatchers.IO) {
-                PdfTools.exportPdfToDownloads(activity, File(doc.pdfPath), doc.name)
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    PdfTools.exportPdfToDownloads(activity, File(doc.pdfPath), doc.name)
+                }
+                snackbarHostState.showSnackbar(if (ok) s.downloadsSavedSuccess else s.errorGeneric)
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar(s.errorGeneric)
+            } finally {
+                isBusy = false
             }
-            isBusy = false
-            snackbarHostState.showSnackbar(if (ok) s.downloadsSavedSuccess else s.errorGeneric)
         }
     }
 
@@ -405,9 +443,18 @@ private fun BestScanApp(
             when (action) {
                 ToolAction.EXTRACT_TEXT -> scope.launch {
                     isBusy = true
-                    val text = OcrHelper.extractTextFromPdf(File(authorized.pdfPath))
-                    isBusy = false
-                    quickOcrResult = text.ifBlank { s.ocrEmpty }
+                    try {
+                        val text = OcrHelper.extractTextFromPdf(
+                            context = activity,
+                            pdfFile = File(authorized.pdfPath),
+                            preferArabic = language == AppLanguage.AR
+                        )
+                        quickOcrResult = text.ifBlank { s.ocrEmpty }
+                    } catch (_: Exception) {
+                        snackbarHostState.showSnackbar(s.errorGeneric)
+                    } finally {
+                        isBusy = false
+                    }
                 }
                 ToolAction.TO_WORD -> exportWordAndShare(authorized)
                 ToolAction.TO_EXCEL -> exportExcelAndShare(authorized)
