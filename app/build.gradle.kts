@@ -93,6 +93,9 @@ dependencies {
     // Google Code Scanner (Free On-Device QR & Barcode Scanner)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
+    // PdfBox-Android (Lossless PDF merge, reorder, extract, append, overlay with true A4 595x842pt)
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
     // Coroutines for smooth background PDF & OCR processing
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")

@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(applicationContext)
 
         val repository = DocumentRepository(applicationContext)
         val prefs = PreferencesManager(applicationContext)
