@@ -1,0 +1,57 @@
+name: Build BestScan Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK file
+        run: cp app/build/outputs/apk/debug/app-debug.apk BestScan-v1.0.0.apk
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BestScan-APK
+          path: BestScan-v1.0.0.apk
+
+      - name: Publish Direct Download Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: "BestScan v1.0.0 (Android APK)"
+          body: |
+            ## BestScan v1.0.0 — ماسح المستندات الاحترافي المجاني
+
+            - مسح ذكي للمستندات بالكاميرا أو المعرض مع قص تلقائي للحواف وتصحيح الميلان وإزالة الظلال
+            - فلاتر احترافية (ألوان، أبيض وأسود، تحسين سحري)
+            - تصدير PDF عالي الجودة **بدون علامة مائية**
+            - وضع **بطاقة الهوية 2×1** (الوجهان في صفحة A4 واحدة)
+            - **توقيع إلكتروني** باللمس على أي مستند PDF
+            - **دمج عدة ملفات PDF** في ملف واحد
+            - **استخراج النصوص (OCR)** محلياً بدون إنترنت
+          files: BestScan-v1.0.0.apk
+          make_latest: true
