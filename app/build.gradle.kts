@@ -38,7 +38,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             val hasReleaseKeystore = !System.getenv("KEYSTORE_FILE").isNullOrBlank()
             if (hasReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
@@ -85,13 +86,13 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Google ML Kit Document Scanner (Auto-crop, Perspective Fix, Filters, Multi-page PDF - 100% Free!)
+    // Google ML Kit Document Scanner (Auto-crop, Perspective Fix, Filters, Multi-page PDF)
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
 
-    // Google ML Kit On-Device Text Recognition (Free Offline OCR)
+    // Google ML Kit On-Device Text Recognition (Latin OCR)
     implementation("com.google.mlkit:text-recognition:16.0.1")
 
-    // Google Code Scanner (Free On-Device QR & Barcode Scanner)
+    // Google Code Scanner (QR & Barcode Scanner)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
     // PdfBox-Android (Lossless PDF merge, reorder, extract, append, overlay with true A4 595x842pt)
@@ -107,6 +108,11 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.09.03"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
