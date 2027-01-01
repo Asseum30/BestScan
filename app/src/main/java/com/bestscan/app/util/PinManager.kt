@@ -1,17 +1,41 @@
 package com.bestscan.app.util
 
 import android.content.Context
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+class CryptoProviderUnavailableException(message: String, cause: Throwable? = null) :
+    GeneralSecurityException(message, cause)
+
+enum class PinVerificationResult {
+    MATCH,
+    MISMATCH,
+    CRYPTO_UNAVAILABLE
+}
 
 /**
  * Cryptographic PIN hashing and persistent brute-force rate limiting.
  *
  * Uses PBKDF2WithHmacSHA256 (65,536 iterations, 16-byte random salt, 256-bit key)
- * and constant-time digest comparison. Uses java.util.Base64 (API 26+) fallback-safe
- * hex encoding so unit tests run identically on JVM and Android API 24+.
+ * and constant-time digest comparison.
+ *
+ * Android API 24-25 compatibility:
+ * - Android's JCA `SecretKeyFactory("PBKDF2WithHmacSHA256")` was introduced in API 26,
+ *   while `Mac("HmacSHA256")` has been supported since API 1.
+ * - When `SecretKeyFactory("PBKDF2WithHmacSHA256")` is unavailable, this class falls back
+ *   to an exact RFC 2898 §5.2 PBKDF2-HMAC-SHA256 derivation over `Mac("HmacSHA256")`,
+ *   producing bit-for-bit identical 256-bit derived keys with zero cryptographic downgrade.
+ * - If no HMAC-SHA256 cryptographic provider is available, throws [CryptoProviderUnavailableException]
+ *   and returns [PinVerificationResult.CRYPTO_UNAVAILABLE] from [verifyPinDetailed] instead of
+ *   misclassifying the failure as an incorrect PIN.
  */
 object PinManager {
 
@@ -19,6 +43,9 @@ object PinManager {
     private const val DEFAULT_ITERATIONS = 65_536
     private const val KEY_LENGTH_BITS = 256
     private const val SALT_BYTES = 16
+
+    @Volatile
+    internal var pbkdf2Deriver: (CharArray, ByteArray, Int, Int) -> ByteArray = ::derivePbkdf2HmacSha256
 
     fun isHashed(storedValue: String?): Boolean {
         if (storedValue.isNullOrBlank()) return false
@@ -29,31 +56,64 @@ object PinManager {
     fun hashPin(pin: String, iterations: Int = DEFAULT_ITERATIONS): String {
         val salt = ByteArray(SALT_BYTES)
         SecureRandom().nextBytes(salt)
-        val derived = pbkdf2(pin.toCharArray(), salt, iterations, KEY_LENGTH_BITS)
-        return "$HASH_PREFIX:$iterations:${toHex(salt)}:${toHex(derived)}"
+        val chars = pin.toCharArray()
+        return try {
+            val derived = pbkdf2Deriver(chars, salt, iterations, KEY_LENGTH_BITS)
+            "$HASH_PREFIX:$iterations:${toHex(salt)}:${toHex(derived)}"
+        } finally {
+            chars.fill('\u0000')
+        }
     }
 
     fun verifyPin(inputPin: String, storedValue: String?): Boolean {
-        if (storedValue.isNullOrBlank()) return false
+        return when (verifyPinDetailed(inputPin, storedValue)) {
+            PinVerificationResult.MATCH -> true
+            PinVerificationResult.MISMATCH -> false
+            PinVerificationResult.CRYPTO_UNAVAILABLE ->
+                throw CryptoProviderUnavailableException("PBKDF2-HMAC-SHA256 provider unavailable")
+        }
+    }
+
+    fun verifyPinDetailed(inputPin: String, storedValue: String?): PinVerificationResult {
+        if (storedValue.isNullOrBlank()) return PinVerificationResult.MISMATCH
         val parts = storedValue.split(":")
         return if (parts.size == 4 && parts[0] == HASH_PREFIX) {
+            val iterations = parts[1].toIntOrNull() ?: return PinVerificationResult.MISMATCH
+            if (iterations < 1_000) return PinVerificationResult.MISMATCH
+            val salt = try {
+                fromHex(parts[2])
+            } catch (_: IllegalArgumentException) {
+                return PinVerificationResult.MISMATCH
+            }
+            val expected = try {
+                fromHex(parts[3])
+            } catch (_: IllegalArgumentException) {
+                return PinVerificationResult.MISMATCH
+            }
+            if (salt.isEmpty() || expected.isEmpty()) return PinVerificationResult.MISMATCH
+
+            val chars = inputPin.toCharArray()
             try {
-                val iterations = parts[1].toInt()
-                if (iterations < 1_000) return false
-                val salt = fromHex(parts[2])
-                val expected = fromHex(parts[3])
-                if (salt.isEmpty() || expected.isEmpty()) return false
-                val actual = pbkdf2(inputPin.toCharArray(), salt, iterations, expected.size * 8)
-                MessageDigest.isEqual(expected, actual)
-            } catch (_: Exception) {
-                false
+                val actual = pbkdf2Deriver(chars, salt, iterations, expected.size * 8)
+                if (MessageDigest.isEqual(expected, actual)) {
+                    PinVerificationResult.MATCH
+                } else {
+                    PinVerificationResult.MISMATCH
+                }
+            } catch (_: CryptoProviderUnavailableException) {
+                PinVerificationResult.CRYPTO_UNAVAILABLE
+            } catch (_: GeneralSecurityException) {
+                PinVerificationResult.CRYPTO_UNAVAILABLE
+            } finally {
+                chars.fill('\u0000')
             }
         } else {
             // Legacy v2.0.0 plaintext compatibility (migrated immediately on load)
-            MessageDigest.isEqual(
+            val matched = MessageDigest.isEqual(
                 storedValue.toByteArray(Charsets.UTF_8),
                 inputPin.toByteArray(Charsets.UTF_8)
             )
+            if (matched) PinVerificationResult.MATCH else PinVerificationResult.MISMATCH
         }
     }
 
@@ -79,12 +139,89 @@ object PinManager {
         else -> 300_000L
     }
 
-    private fun pbkdf2(password: CharArray, salt: ByteArray, iterations: Int, keyBits: Int): ByteArray {
+    internal fun derivePbkdf2HmacSha256(
+        password: CharArray,
+        salt: ByteArray,
+        iterations: Int,
+        keyBits: Int
+    ): ByteArray {
         val spec = PBEKeySpec(password, salt, iterations, keyBits)
         return try {
             SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } catch (_: NoSuchAlgorithmException) {
+            // Android API 24 & 25 lack SecretKeyFactory("PBKDF2WithHmacSHA256");
+            // fall back to exact RFC 2898 §5.2 PBKDF2-HMAC-SHA256 over JCA Mac("HmacSHA256").
+            pbkdf2HmacSha256ViaMac(password, salt, iterations, keyBits)
         } finally {
             spec.clearPassword()
+        }
+    }
+
+    /**
+     * Exact RFC 2898 §5.2 PBKDF2-HMAC-SHA256 implementation using JCA `Mac("HmacSHA256")`
+     * (supported on all Android versions since API 1). Produces bit-for-bit identical output
+     * to `SecretKeyFactory("PBKDF2WithHmacSHA256")` with zero downgrade.
+     */
+    internal fun pbkdf2HmacSha256ViaMac(
+        password: CharArray,
+        salt: ByteArray,
+        iterations: Int,
+        keyBits: Int
+    ): ByteArray {
+        require(iterations > 0) { "iterations must be positive" }
+        require(keyBits > 0 && keyBits % 8 == 0) { "keyBits must be a positive multiple of 8" }
+
+        val dkLen = keyBits / 8
+        val mac = try {
+            Mac.getInstance("HmacSHA256")
+        } catch (e: NoSuchAlgorithmException) {
+            throw CryptoProviderUnavailableException("HmacSHA256 provider unavailable", e)
+        }
+
+        val encoded: ByteBuffer = Charsets.UTF_8.encode(CharBuffer.wrap(password))
+        val passwordBytes = ByteArray(encoded.remaining())
+        encoded.get(passwordBytes)
+        if (encoded.hasArray()) {
+            encoded.array().fill(0)
+        }
+
+        return try {
+            // JCA SecretKeySpec rejects an empty byte array; RFC 2104 pads a zero-length key with 0x00 bytes anyway.
+            val keyBytes = if (passwordBytes.isEmpty()) ByteArray(1) else passwordBytes
+            mac.init(SecretKeySpec(keyBytes, "HmacSHA256"))
+            val hLen = mac.macLength
+            val blocks = (dkLen + hLen - 1) / hLen
+            val output = ByteArray(blocks * hLen)
+            val blockIndexBytes = ByteArray(4)
+
+            for (block in 1..blocks) {
+                blockIndexBytes[0] = (block ushr 24).toByte()
+                blockIndexBytes[1] = (block ushr 16).toByte()
+                blockIndexBytes[2] = (block ushr 8).toByte()
+                blockIndexBytes[3] = block.toByte()
+
+                mac.reset()
+                mac.update(salt)
+                mac.update(blockIndexBytes)
+                var u = mac.doFinal()
+                val t = u.copyOf()
+
+                for (iter in 2..iterations) {
+                    mac.reset()
+                    u = mac.doFinal(u)
+                    for (j in t.indices) {
+                        t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+                    }
+                }
+                System.arraycopy(t, 0, output, (block - 1) * hLen, hLen)
+                t.fill(0)
+                u.fill(0)
+            }
+            output.copyOf(dkLen)
+        } catch (e: GeneralSecurityException) {
+            throw CryptoProviderUnavailableException("PBKDF2-HMAC-SHA256 derivation failed", e)
+        } finally {
+            passwordBytes.fill(0)
         }
     }
 
