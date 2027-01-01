@@ -10,11 +10,14 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.googlecode.tesseract.android.TessBaseAPI
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.coroutines.coroutineContext
 
 enum class OcrScript {
     AUTO,
@@ -28,7 +31,7 @@ enum class OcrScript {
  * - Latin script (EN/FR/DE/ES/TR): Google ML Kit Text Recognition (on-device).
  * - AUTO: prioritizes Arabic when preferred (or when app UI is Arabic) and falls back across engines
  *   so bilingual documents (e.g. Arabic + French/English) extract cleanly.
- * Streams and recycles ONE rendered page at a time to avoid OutOfMemoryError.
+ * Streams and recycles ONE memory-bounded page bitmap at a time and honors coroutine cancellation.
  */
 object OcrHelper {
 
@@ -49,7 +52,7 @@ object OcrHelper {
             }
             context.filesDir
         } catch (_: Exception) {
-            tmp.delete()
+            runCatching { tmp.delete() }
             null
         }
     }
@@ -61,6 +64,7 @@ object OcrHelper {
         preferArabic: Boolean = false
     ): String = withContext(Dispatchers.IO) {
         if (!pdfFile.exists()) return@withContext ""
+        coroutineContext.ensureActive()
 
         val useArabicPrimary = script == OcrScript.ARABIC || (script == OcrScript.AUTO && preferArabic)
         val mlKitRecognizer = if (script != OcrScript.ARABIC) {
@@ -84,17 +88,24 @@ object OcrHelper {
 
         val (readablePdf, isTempPdf) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
         val resultBuilder = StringBuilder()
+        val maxPixels = BitmapBudget.safeSingleBitmapMaxPixels(
+            hardCapPixels = BitmapBudget.DEFAULT_OCR_MAX_PIXELS
+        )
         try {
             ParcelFileDescriptor.open(readablePdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
                 PdfRenderer(fd).use { renderer ->
                     val totalPages = renderer.pageCount
                     for (index in 0 until totalPages) {
+                        coroutineContext.ensureActive()
                         var bitmap: Bitmap? = null
                         try {
                             bitmap = renderer.openPage(index).use { page ->
-                                val scale = 1500f / page.width.coerceAtLeast(1)
-                                val width = (page.width * scale).toInt().coerceAtLeast(1)
-                                val height = (page.height * scale).toInt().coerceAtLeast(1)
+                                val (width, height) = BitmapBudget.computeRenderDimensions(
+                                    pageWidthPt = page.width,
+                                    pageHeightPt = page.height,
+                                    targetWidth = 1500,
+                                    maxTotalPixels = maxPixels
+                                )
                                 Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
                                     Canvas(bmp).drawColor(Color.WHITE)
                                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -114,6 +125,8 @@ object OcrHelper {
                                 }
                                 resultBuilder.append(pageText).append("\n\n")
                             }
+                        } catch (ce: CancellationException) {
+                            throw ce
                         } finally {
                             bitmap?.recycle()
                         }
@@ -140,6 +153,8 @@ object OcrHelper {
             val recognizer = mlKitRecognizer ?: return ""
             return try {
                 recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().text.trim()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 ""
             }

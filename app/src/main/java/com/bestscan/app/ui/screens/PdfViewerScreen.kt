@@ -95,6 +95,7 @@ import java.io.File
 @Composable
 fun PdfViewerScreen(
     document: ScannedDocument,
+    sessionEpoch: Long = 1L,
     onBack: () -> Unit,
     onAddPagesFromCamera: (ScannedDocument) -> Unit,
     onAddPagesFromGallery: (ScannedDocument) -> Unit,
@@ -108,7 +109,8 @@ fun PdfViewerScreen(
     onExportWord: (ScannedDocument) -> Unit,
     onExportExcel: (ScannedDocument) -> Unit,
     onSaveToGallery: (ScannedDocument) -> Unit,
-    onExportLongImage: (ScannedDocument) -> Unit,
+    onSaveLongImageToGallery: (ScannedDocument) -> Unit,
+    onShareLongImage: (ScannedDocument) -> Unit,
     onSaveToDownloads: (ScannedDocument) -> Unit,
     onDeleteDocument: (ScannedDocument) -> Unit
 ) {
@@ -119,7 +121,14 @@ fun PdfViewerScreen(
     val pageLoader = remember(document.id, document.pdfPath, document.pageCount, document.isLocked) {
         com.bestscan.app.util.PdfPageLoader(context, File(document.pdfPath))
     }
-    val totalPages = pageLoader.pageCount
+    var loadState by remember(pageLoader) {
+        mutableStateOf<com.bestscan.app.util.PdfLoadState>(com.bestscan.app.util.PdfLoadState.Loading)
+    }
+    val totalPages = (loadState as? com.bestscan.app.util.PdfLoadState.Ready)?.pageCount ?: 0
+
+    LaunchedEffect(pageLoader) {
+        loadState = pageLoader.open()
+    }
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
@@ -209,36 +218,46 @@ fun PdfViewerScreen(
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            if (totalPages == 0) {
-                Text(s.errorGeneric, modifier = Modifier.align(Alignment.Center))
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(count = totalPages, key = { idx -> "${document.pdfPath}_$idx" }) { index ->
-                        LazyPdfPageCard(
-                            loader = pageLoader,
-                            pageIndex = index,
-                            totalPages = totalPages
-                        )
-                    }
-
-                    // "+ Add" dashed card below the last page
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(74.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
-                                .clickable { onAddPagesFromCamera(document) },
-                            contentAlignment = Alignment.Center
+            when (loadState) {
+                is com.bestscan.app.util.PdfLoadState.Loading -> {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                }
+                is com.bestscan.app.util.PdfLoadState.Error -> {
+                    Text(s.errorCorruptPdf, modifier = Modifier.align(Alignment.Center).padding(24.dp))
+                }
+                is com.bestscan.app.util.PdfLoadState.Ready -> {
+                    if (totalPages == 0) {
+                        Text(s.errorGeneric, modifier = Modifier.align(Alignment.Center))
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(s.add, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
+                            items(count = totalPages, key = { idx -> "${document.pdfPath}_$idx" }) { index ->
+                                LazyPdfPageCard(
+                                    loader = pageLoader,
+                                    pageIndex = index,
+                                    totalPages = totalPages
+                                )
+                            }
+
+                            // "+ Add" dashed card below the last page
+                            item {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(74.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                                        .clickable { onAddPagesFromCamera(document) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(s.add, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
+                                    }
+                                }
                             }
                         }
                     }
@@ -247,7 +266,7 @@ fun PdfViewerScreen(
         }
     }
 
-    // CamScanner-style More Bottom Sheet (Screenshot 6!)
+    // CamScanner-style More Bottom Sheet
     if (showMoreSheet) {
         ModalBottomSheet(onDismissRequest = { showMoreSheet = false }) {
             Column(
@@ -274,13 +293,17 @@ fun PdfViewerScreen(
                 Spacer(modifier = Modifier.height(14.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     SheetGridAction(Icons.Default.Print, Color(0xFF14B8A6), s.print, Modifier.weight(1f)) {
-                        showMoreSheet = false; PdfTools.printPdf(context, File(document.pdfPath), document.name)
+                        showMoreSheet = false
+                        scope.launch {
+                            val ok = PdfTools.printPdfAsync(context, File(document.pdfPath), document.name)
+                            if (!ok) Toast.makeText(context, s.errorNoApp, Toast.LENGTH_SHORT).show()
+                        }
                     }
                     SheetGridAction(Icons.Default.PhotoLibrary, Color(0xFF10B981), s.saveToGallery, Modifier.weight(1f)) {
                         showMoreSheet = false; onSaveToGallery(document)
                     }
                     SheetGridAction(Icons.Default.ViewDay, Color(0xFF0EA5E9), s.pdfToLongImage, Modifier.weight(1f)) {
-                        showMoreSheet = false; onExportLongImage(document)
+                        showMoreSheet = false; onShareLongImage(document)
                     }
                 }
 
@@ -298,6 +321,8 @@ fun PdfViewerScreen(
                                 preferArabic = preferArabic
                             )
                             extractedText = text.ifBlank { s.ocrEmpty }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
                         } catch (_: Exception) {
                             extractedText = s.errorGeneric
                         } finally {
@@ -307,6 +332,9 @@ fun PdfViewerScreen(
                 }
                 SheetListRow(Icons.Default.TableChart, s.toExcel) {
                     showMoreSheet = false; onExportExcel(document)
+                }
+                SheetListRow(Icons.Default.ViewDay, s.saveLongImageToGallery) {
+                    showMoreSheet = false; onSaveLongImageToGallery(document)
                 }
                 SheetListRow(Icons.AutoMirrored.Filled.BrandingWatermark, s.addWatermark) {
                     showMoreSheet = false; showWatermarkDialog = true
@@ -353,8 +381,12 @@ fun PdfViewerScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cb.setPrimaryClip(ClipData.newPlainText("BestScan OCR", text))
+                    com.bestscan.app.util.ClipboardHelper.copyText(
+                        context = context,
+                        label = "BestScan OCR",
+                        text = text,
+                        isSensitive = true
+                    )
                     Toast.makeText(context, s.copiedSuccess, Toast.LENGTH_SHORT).show()
                 }) {
                     Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
@@ -420,6 +452,7 @@ fun PdfViewerScreen(
             isSettingNewPin = true,
             storedPinHash = document.pinHash,
             documentName = document.name,
+            sessionEpoch = sessionEpoch,
             onDismiss = { showPinDialog = false },
             onSuccess = { newPin ->
                 showPinDialog = false
