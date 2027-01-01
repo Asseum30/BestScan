@@ -116,8 +116,8 @@ fun PdfViewerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val pageLoader = remember(document.id, document.pdfPath, document.pageCount) {
-        com.bestscan.app.util.PdfPageLoader(File(document.pdfPath))
+    val pageLoader = remember(document.id, document.pdfPath, document.pageCount, document.isLocked) {
+        com.bestscan.app.util.PdfPageLoader(context, File(document.pdfPath))
     }
     val totalPages = pageLoader.pageCount
 
@@ -335,7 +335,7 @@ fun PdfViewerScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(modifier = Modifier.size(28.dp))
                     Spacer(modifier = Modifier.width(16.dp))
-                    Text("OCR...")
+                    Text(s.ocrLoading)
                 }
             },
             confirmButton = {}
@@ -369,7 +369,9 @@ fun PdfViewerScreen(
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
-                        context.startActivity(Intent.createChooser(send, s.share))
+                        if (!PdfTools.safeStartActivity(context, Intent.createChooser(send, s.share))) {
+                            Toast.makeText(context, s.errorNoApp, Toast.LENGTH_SHORT).show()
+                        }
                     }) { Text(s.share) }
                     TextButton(onClick = { extractedText = null }) { Text(s.close) }
                 }

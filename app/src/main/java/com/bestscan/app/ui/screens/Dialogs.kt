@@ -276,6 +276,15 @@ fun PinDialog(
                     }
                 }
 
+                if (isSettingNewPin && currentPinVerified) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = s.pinForgotWarning,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
                 if (isSettingNewPin && isCurrentlyLocked && currentPinVerified) {
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(
@@ -565,8 +574,12 @@ fun QrResultDialog(
 ) {
     val s = LocalAppStrings.current
     val context = LocalContext.current
-    val isUrl = rawValue.startsWith("http://", ignoreCase = true) ||
-        rawValue.startsWith("https://", ignoreCase = true)
+    val isUrl = remember(rawValue) {
+        val trimmed = rawValue.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase()
+        (scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -579,7 +592,8 @@ fun QrResultDialog(
                 if (isUrl) {
                     OutlinedButton(
                         onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawValue)))
+                            val ok = PdfTools.safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(rawValue.trim())))
+                            if (!ok) Toast.makeText(context, s.errorNoApp, Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))

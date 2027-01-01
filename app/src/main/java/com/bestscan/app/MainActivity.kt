@@ -1,11 +1,14 @@
 package com.bestscan.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Toast
@@ -50,20 +53,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.bestscan.app.data.DocumentRepository
-import com.bestscan.app.data.PreferencesManager
-import com.bestscan.app.i18n.AppLanguage
-import com.bestscan.app.i18n.AppThemeMode
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.bestscan.app.domain.OperationErrorKind
 import com.bestscan.app.i18n.LocalAppStrings
-import com.bestscan.app.model.DocumentFolder
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.ui.screens.DocumentPickerDialog
 import com.bestscan.app.ui.screens.FilesTab
@@ -80,9 +82,12 @@ import com.bestscan.app.ui.screens.ToolsTab
 import com.bestscan.app.ui.screens.WatermarkDialog
 import com.bestscan.app.ui.theme.BestScanTheme
 import com.bestscan.app.util.LockPolicy
-import com.bestscan.app.util.OcrHelper
 import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.PendingLockChallenge
+import com.bestscan.app.viewmodel.BestScanViewModel
+import com.bestscan.app.viewmodel.ImageImportMode
+import com.bestscan.app.viewmodel.PendingStorageAction
+import com.bestscan.app.viewmodel.ScanModeRequest
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions.RESULT_FORMAT_JPEG
@@ -90,103 +95,68 @@ import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions.RESULT_
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions.SCANNER_MODE_FULL
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(applicationContext)
-
-        val repository = DocumentRepository(applicationContext)
-        val prefs = PreferencesManager(applicationContext)
+        PDFBoxResourceLoader.init(applicationContext)
 
         setContent {
-            var language by remember { mutableStateOf(prefs.getLanguage()) }
-            var themeMode by remember { mutableStateOf(prefs.getThemeMode()) }
+            val vm: BestScanViewModel = viewModel()
+            val state by vm.uiState.collectAsState()
 
-            BestScanTheme(language = language, themeMode = themeMode) {
-                BestScanApp(
-                    activity = this,
-                    repository = repository,
-                    language = language,
-                    themeMode = themeMode,
-                    onLanguageChange = {
-                        language = it
-                        prefs.setLanguage(it)
-                    },
-                    onThemeChange = {
-                        themeMode = it
-                        prefs.setThemeMode(it)
-                    }
-                )
+            BestScanTheme(language = state.language, themeMode = state.themeMode) {
+                BestScanAppHost(activity = this, vm = vm)
             }
         }
     }
 }
 
-private enum class ScanModeRequest {
-    DOCUMENT,
-    ID_CARD,
-    TIMESTAMP,
-    APPEND_TO_DOC
-}
-
-private enum class ImageImportMode {
-    NEW_PDF,
-    COLLAGE,
-    APPEND_TO_DOC
-}
-
 @Composable
-private fun BestScanApp(
+private fun BestScanAppHost(
     activity: Activity,
-    repository: DocumentRepository,
-    language: AppLanguage,
-    themeMode: AppThemeMode,
-    onLanguageChange: (AppLanguage) -> Unit,
-    onThemeChange: (AppThemeMode) -> Unit
+    vm: BestScanViewModel
 ) {
     val s = LocalAppStrings.current
+    val state by vm.uiState.collectAsState()
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var documents by remember { mutableStateOf<List<ScannedDocument>>(emptyList()) }
-    var folders by remember { mutableStateOf<List<DocumentFolder>>(emptyList()) }
-    var activeDocument by remember { mutableStateOf<ScannedDocument?>(null) }
-    var isBusy by remember { mutableStateOf(false) }
-
-    // Pending actions state
-    var pendingScanMode by remember { mutableStateOf(ScanModeRequest.DOCUMENT) }
-    var pendingImageImportMode by remember { mutableStateOf(ImageImportMode.NEW_PDF) }
-    var targetDocForAppend by remember { mutableStateOf<ScannedDocument?>(null) }
-
-    // Global sheets & dialogs
-    var shareSheetDoc by remember { mutableStateOf<ScannedDocument?>(null) }
+    // Dialog states saved across rotation where serializable
+    var shareSheetDocId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingToolName by rememberSaveable { mutableStateOf<String?>(null) }
+    var docForWatermarkId by rememberSaveable { mutableStateOf<String?>(null) }
+    var docForSignatureId by rememberSaveable { mutableStateOf<String?>(null) }
+    var docForPageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var docForPinSetupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var quickOcrResult by rememberSaveable { mutableStateOf<String?>(null) }
+    var qrResultValue by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingLockChallenge by remember { mutableStateOf<PendingLockChallenge?>(null) }
-    var pendingToolForPicker by remember { mutableStateOf<ToolAction?>(null) }
-    var docForWatermark by remember { mutableStateOf<ScannedDocument?>(null) }
-    var docForSignature by remember { mutableStateOf<ScannedDocument?>(null) }
-    var docForPageEditor by remember { mutableStateOf<ScannedDocument?>(null) }
-    var docForPinSetup by remember { mutableStateOf<ScannedDocument?>(null) }
-    var quickOcrResult by remember { mutableStateOf<String?>(null) }
-    var qrResultValue by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        documents = repository.loadDocuments()
-        folders = repository.loadFolders()
+    fun showError(kind: OperationErrorKind) {
+        val msg = when (kind) {
+            OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF -> s.errorCorruptPdf
+            OperationErrorKind.NO_APP_TO_HANDLE -> s.errorNoApp
+            OperationErrorKind.METADATA_CORRUPTED -> s.errorMetadataCorrupted
+            OperationErrorKind.GENERIC -> s.errorGeneric
+        }
+        scope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
-    /**
-     * Centralized PIN enforcement gate: EVERY action on one or more documents
-     * (open, share, print, OCR, convert, save, edit, sign, watermark, rename,
-     * move, delete, merge) must pass through this gate.
-     */
+    LaunchedEffect(state.metadataCorrupted) {
+        if (state.metadataCorrupted) {
+            snackbarHostState.showSnackbar(s.errorMetadataCorrupted)
+        }
+    }
+
     fun requireAllUnlocked(targetDocs: List<ScannedDocument>, onAuthorized: () -> Unit) {
         val locked = LockPolicy.lockedDocumentsIn(targetDocs)
         if (locked.isEmpty()) {
@@ -200,105 +170,116 @@ private fun BestScanApp(
         requireAllUnlocked(listOf(doc)) { onAuthorized(doc) }
     }
 
-    fun getFileDisplayName(uri: Uri): String? {
-        return try {
-            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-        } catch (e: Exception) {
-            null
+    fun getFileDisplayName(uri: Uri): String? = runCatching {
+        activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
+
+    fun executeStorageExport(action: PendingStorageAction, doc: ScannedDocument) {
+        when (action) {
+            PendingStorageAction.GALLERY_IMAGES -> vm.exportGallery(
+                doc = doc,
+                onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.gallerySavedSuccess) } },
+                onError = ::showError
+            )
+            PendingStorageAction.LONG_IMAGE -> vm.exportLongImages(
+                doc = doc,
+                onReady = { files ->
+                    if (files.size > 1) {
+                        scope.launch {
+                            snackbarHostState.showSnackbar(
+                                String.format(Locale.getDefault(), s.longImageSplitNotice, files.size)
+                            )
+                        }
+                    }
+                    if (!PdfTools.shareMultipleFiles(activity, files, "image/jpeg", doc.name)) {
+                        showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                    }
+                },
+                onError = ::showError
+            )
+            PendingStorageAction.DOWNLOADS_PDF -> vm.exportDownloads(
+                doc = doc,
+                onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.downloadsSavedSuccess) } },
+                onError = ::showError
+            )
         }
     }
 
-    // 1. Google ML Kit Document Scanner Launcher
+    // Android 7-9 (API 24-28) runtime storage permission launcher
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = vm.pendingStorageAction
+        val doc = vm.findDocumentById(vm.pendingStorageDocId)
+        vm.pendingStorageAction = null
+        vm.pendingStorageDocId = null
+        if (granted && action != null && doc != null) {
+            executeStorageExport(action, doc)
+        } else if (!granted) {
+            scope.launch { snackbarHostState.showSnackbar(s.errorPermissionDenied) }
+        }
+    }
+
+    fun requestStorageExport(action: PendingStorageAction, doc: ScannedDocument) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                activity,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                vm.pendingStorageAction = action
+                vm.pendingStorageDocId = doc.id
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return
+            }
+        }
+        executeStorageExport(action, doc)
+    }
+
     val scannerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data) ?: return@rememberLauncherForActivityResult
-            scope.launch {
-                isBusy = true
-                val updatedOrNew: ScannedDocument? = when (pendingScanMode) {
-                    ScanModeRequest.ID_CARD -> {
-                        val uris = scanResult.pages?.map { it.imageUri }.orEmpty()
-                        repository.saveIdCardDocument(uris)
-                    }
-                    ScanModeRequest.TIMESTAMP -> {
-                        scanResult.pdf?.let { pdf ->
-                            repository.saveScannedPdf(pdf.uri, pdf.pageCount, "Timestamp", applyTimestamp = true)
-                        }
-                    }
-                    ScanModeRequest.APPEND_TO_DOC -> {
-                        val target = targetDocForAppend
-                        val uris = scanResult.pages?.map { it.imageUri }.orEmpty()
-                        if (target != null && uris.isNotEmpty()) {
-                            repository.appendPagesToDocument(target, uris)
-                        } else null
-                    }
-                    ScanModeRequest.DOCUMENT -> {
-                        scanResult.pdf?.let { pdf ->
-                            repository.saveScannedPdf(pdf.uri, pdf.pageCount, "PDF", applyTimestamp = false)
-                        }
-                    }
-                }
-                documents = repository.loadDocuments()
-                isBusy = false
-
-                if (updatedOrNew != null) {
-                    activeDocument = updatedOrNew
-                    snackbarHostState.showSnackbar(s.savedSuccess)
-                } else {
-                    snackbarHostState.showSnackbar(s.errorGeneric)
-                }
-            }
+            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
+                ?: return@rememberLauncherForActivityResult
+            vm.handleScanResult(
+                pdfUri = scanResult.pdf?.uri,
+                pdfPageCount = scanResult.pdf?.pageCount ?: 0,
+                pageImageUris = scanResult.pages?.map { it.imageUri }.orEmpty(),
+                onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                onError = ::showError
+            )
         }
     }
 
-    // 2. Gallery Multi-Image Picker Launcher (Import Images / Collage / Append)
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            isBusy = true
-            val resultDoc = when (pendingImageImportMode) {
-                ImageImportMode.COLLAGE -> repository.createCollageDocument(uris)
-                ImageImportMode.APPEND_TO_DOC -> targetDocForAppend?.let { repository.appendPagesToDocument(it, uris) }
-                ImageImportMode.NEW_PDF -> repository.importImagesAsDocument(uris)
-            }
-            documents = repository.loadDocuments()
-            isBusy = false
-            if (resultDoc != null) {
-                activeDocument = resultDoc
-                snackbarHostState.showSnackbar(s.savedSuccess)
-            } else {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            }
-        }
+        vm.handleImportedImages(
+            uris = uris,
+            onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+            onError = ::showError
+        )
     }
 
-    // 3. System PDF File Picker (Import existing PDF files)
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            isBusy = true
-            val imported = repository.importPdfFile(uri, getFileDisplayName(uri))
-            documents = repository.loadDocuments()
-            isBusy = false
-            if (imported != null) {
-                activeDocument = imported
-                snackbarHostState.showSnackbar(s.savedSuccess)
-            } else {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            }
-        }
+        vm.handleImportedPdf(
+            uri = uri,
+            displayName = getFileDisplayName(uri),
+            onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+            onError = ::showError
+        )
     }
 
     fun launchDocumentScanner(mode: ScanModeRequest, appendTarget: ScannedDocument? = null) {
-        pendingScanMode = mode
-        targetDocForAppend = appendTarget
+        vm.pendingScanMode = mode
+        vm.targetDocIdForAppend = appendTarget?.id
         val builder = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(true)
             .setScannerMode(SCANNER_MODE_FULL)
@@ -312,35 +293,24 @@ private fun BestScanApp(
         GmsDocumentScanning.getClient(builder.build())
             .getStartScanIntent(activity)
             .addOnSuccessListener { intentSender ->
-                scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                runCatching {
+                    scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                }.onFailure { showError(OperationErrorKind.GENERIC) }
             }
-            .addOnFailureListener {
-                scope.launch { snackbarHostState.showSnackbar(s.errorGeneric) }
-            }
+            .addOnFailureListener { showError(OperationErrorKind.GENERIC) }
     }
 
     fun launchQrScanner() {
         GmsBarcodeScanning.getClient(activity).startScan()
-            .addOnSuccessListener { barcode ->
-                barcode.rawValue?.let { qrResultValue = it }
-            }
-            .addOnFailureListener {
-                scope.launch { snackbarHostState.showSnackbar(s.errorGeneric) }
-            }
+            .addOnSuccessListener { barcode -> barcode.rawValue?.let { qrResultValue = it } }
+            .addOnFailureListener { showError(OperationErrorKind.GENERIC) }
     }
 
     fun exportWordAndShare(doc: ScannedDocument) {
-        scope.launch {
-            isBusy = true
-            try {
-                val text = OcrHelper.extractTextFromPdf(
-                    context = activity,
-                    pdfFile = File(doc.pdfPath),
-                    preferArabic = language == AppLanguage.AR
-                )
-                val docx = withContext(Dispatchers.IO) {
-                    PdfTools.createWordDocx(activity, doc.name, text, emptyFallback = s.ocrEmpty)
-                }
+        vm.exportWord(
+            doc = doc,
+            emptyFallback = s.ocrEmpty,
+            onReady = { docx ->
                 if (!PdfTools.shareFile(
                         activity,
                         docx,
@@ -348,123 +318,50 @@ private fun BestScanApp(
                         "${doc.name}.docx"
                     )
                 ) {
-                    snackbarHostState.showSnackbar(s.errorGeneric)
+                    showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
-            } catch (_: Exception) {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            } finally {
-                isBusy = false
-            }
-        }
+            },
+            onError = ::showError
+        )
     }
 
     fun exportExcelAndShare(doc: ScannedDocument) {
-        scope.launch {
-            isBusy = true
-            try {
-                val text = OcrHelper.extractTextFromPdf(
-                    context = activity,
-                    pdfFile = File(doc.pdfPath),
-                    preferArabic = language == AppLanguage.AR
-                )
-                val csv = withContext(Dispatchers.IO) {
-                    PdfTools.createExcelCsv(activity, doc.name, text)
-                }
+        vm.exportExcel(
+            doc = doc,
+            onReady = { csv ->
                 if (!PdfTools.shareFile(activity, csv, "text/csv", "${doc.name}.csv")) {
-                    snackbarHostState.showSnackbar(s.errorGeneric)
+                    showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
-            } catch (_: Exception) {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            } finally {
-                isBusy = false
-            }
-        }
-    }
-
-    fun saveDocToGallery(doc: ScannedDocument) {
-        scope.launch {
-            isBusy = true
-            try {
-                val count = withContext(Dispatchers.IO) {
-                    PdfTools.exportPdfToGalleryImages(activity, File(doc.pdfPath), doc.name)
-                }
-                snackbarHostState.showSnackbar(if (count > 0) s.gallerySavedSuccess else s.errorGeneric)
-            } catch (_: Exception) {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            } finally {
-                isBusy = false
-            }
-        }
-    }
-
-    fun exportLongImageAndShare(doc: ScannedDocument) {
-        scope.launch {
-            isBusy = true
-            try {
-                val file = withContext(Dispatchers.IO) {
-                    PdfTools.exportPdfToLongImage(activity, File(doc.pdfPath), doc.name, saveToGallery = true)
-                }
-                if (file != null) {
-                    PdfTools.shareFile(activity, file, "image/jpeg", "${doc.name}_long.jpg")
-                } else {
-                    snackbarHostState.showSnackbar(s.errorGeneric)
-                }
-            } catch (_: Exception) {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            } finally {
-                isBusy = false
-            }
-        }
-    }
-
-    fun saveDocToDownloads(doc: ScannedDocument) {
-        scope.launch {
-            isBusy = true
-            try {
-                val ok = withContext(Dispatchers.IO) {
-                    PdfTools.exportPdfToDownloads(activity, File(doc.pdfPath), doc.name)
-                }
-                snackbarHostState.showSnackbar(if (ok) s.downloadsSavedSuccess else s.errorGeneric)
-            } catch (_: Exception) {
-                snackbarHostState.showSnackbar(s.errorGeneric)
-            } finally {
-                isBusy = false
-            }
-        }
+            },
+            onError = ::showError
+        )
     }
 
     fun executeToolOnDocument(action: ToolAction, doc: ScannedDocument) {
         if (action == ToolAction.LOCK_DOC) {
-            // PinDialog itself requires verifying the current PIN before unlocking or changing PIN.
-            docForPinSetup = doc
+            docForPinSetupId = doc.id
             return
         }
         requireUnlocked(doc) { authorized ->
             when (action) {
-                ToolAction.EXTRACT_TEXT -> scope.launch {
-                    isBusy = true
-                    try {
-                        val text = OcrHelper.extractTextFromPdf(
-                            context = activity,
-                            pdfFile = File(authorized.pdfPath),
-                            preferArabic = language == AppLanguage.AR
-                        )
-                        quickOcrResult = text.ifBlank { s.ocrEmpty }
-                    } catch (_: Exception) {
-                        snackbarHostState.showSnackbar(s.errorGeneric)
-                    } finally {
-                        isBusy = false
-                    }
-                }
+                ToolAction.EXTRACT_TEXT -> vm.extractOcr(
+                    doc = authorized,
+                    onSuccess = { text -> quickOcrResult = text.ifBlank { s.ocrEmpty } },
+                    onError = ::showError
+                )
                 ToolAction.TO_WORD -> exportWordAndShare(authorized)
                 ToolAction.TO_EXCEL -> exportExcelAndShare(authorized)
-                ToolAction.PDF_TO_IMAGES -> saveDocToGallery(authorized)
-                ToolAction.PDF_TO_LONG_IMAGE -> exportLongImageAndShare(authorized)
-                ToolAction.SIGN -> docForSignature = authorized
-                ToolAction.ADD_WATERMARK -> docForWatermark = authorized
-                ToolAction.EXTRACT_PAGES, ToolAction.REORDER_PAGES -> docForPageEditor = authorized
-                ToolAction.PRINT -> PdfTools.printPdf(activity, File(authorized.pdfPath), authorized.name)
-                else -> activeDocument = authorized
+                ToolAction.PDF_TO_IMAGES -> requestStorageExport(PendingStorageAction.GALLERY_IMAGES, authorized)
+                ToolAction.PDF_TO_LONG_IMAGE -> requestStorageExport(PendingStorageAction.LONG_IMAGE, authorized)
+                ToolAction.SIGN -> docForSignatureId = authorized.id
+                ToolAction.ADD_WATERMARK -> docForWatermarkId = authorized.id
+                ToolAction.EXTRACT_PAGES, ToolAction.REORDER_PAGES -> docForPageEditorId = authorized.id
+                ToolAction.PRINT -> {
+                    if (!PdfTools.printPdf(activity, File(authorized.pdfPath), authorized.name)) {
+                        showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                    }
+                }
+                else -> vm.openActiveDocument(authorized)
             }
         }
     }
@@ -475,111 +372,89 @@ private fun BestScanApp(
             ToolAction.ID_CARDS -> launchDocumentScanner(ScanModeRequest.ID_CARD)
             ToolAction.TIMESTAMP_SCAN -> launchDocumentScanner(ScanModeRequest.TIMESTAMP)
             ToolAction.COLLAGE -> {
-                pendingImageImportMode = ImageImportMode.COLLAGE
-                imagePickerLauncher.launch("image/*")
+                vm.pendingImageImportMode = ImageImportMode.COLLAGE
+                runCatching { imagePickerLauncher.launch("image/*") }
+                    .onFailure { showError(OperationErrorKind.NO_APP_TO_HANDLE) }
             }
             ToolAction.IMPORT_IMAGES -> {
-                pendingImageImportMode = ImageImportMode.NEW_PDF
-                imagePickerLauncher.launch("image/*")
+                vm.pendingImageImportMode = ImageImportMode.NEW_PDF
+                runCatching { imagePickerLauncher.launch("image/*") }
+                    .onFailure { showError(OperationErrorKind.NO_APP_TO_HANDLE) }
             }
-            ToolAction.IMPORT_FILES -> pdfPickerLauncher.launch(arrayOf("application/pdf"))
+            ToolAction.IMPORT_FILES -> {
+                runCatching { pdfPickerLauncher.launch(arrayOf("application/pdf")) }
+                    .onFailure { showError(OperationErrorKind.NO_APP_TO_HANDLE) }
+            }
             ToolAction.MERGE_FILES -> {
-                if (documents.size < 2) {
+                if (state.documents.size < 2) {
                     scope.launch { snackbarHostState.showSnackbar(s.selectTwoDocs) }
                 } else {
-                    selectedTab = 1
+                    vm.selectTab(1)
                 }
             }
             ToolAction.SCAN_QR -> launchQrScanner()
-            else -> pendingToolForPicker = action
+            else -> pendingToolName = action.name
         }
     }
 
-    val currentDoc = activeDocument
+    val currentDoc = state.activeDocument
     if (currentDoc != null) {
         PdfViewerScreen(
             document = currentDoc,
-            onBack = { activeDocument = null },
+            onBack = { vm.openActiveDocument(null) },
             onAddPagesFromCamera = { launchDocumentScanner(ScanModeRequest.APPEND_TO_DOC, it) },
             onAddPagesFromGallery = {
-                targetDocForAppend = it
-                pendingImageImportMode = ImageImportMode.APPEND_TO_DOC
-                imagePickerLauncher.launch("image/*")
+                vm.targetDocIdForAppend = it.id
+                vm.pendingImageImportMode = ImageImportMode.APPEND_TO_DOC
+                runCatching { imagePickerLauncher.launch("image/*") }
+                    .onFailure { showError(OperationErrorKind.NO_APP_TO_HANDLE) }
             },
-            onRenameDocument = { doc, newName ->
-                scope.launch {
-                    documents = repository.renameDocument(doc.id, newName)
-                    activeDocument = documents.find { it.id == doc.id }
-                }
-            },
-            onUpdateTags = { doc, tags ->
-                scope.launch {
-                    documents = repository.updateDocumentTags(doc.id, tags)
-                    activeDocument = documents.find { it.id == doc.id }
-                }
-            },
+            onRenameDocument = { doc, newName -> vm.renameDocument(doc.id, newName) },
+            onUpdateTags = { doc, tags -> vm.updateTags(doc.id, tags) },
             onSignDocument = { doc, sigBmp, pageIdx ->
-                scope.launch {
-                    isBusy = true
-                    val signed = repository.saveSignedDocument(doc, sigBmp, pageIdx)
-                    sigBmp.recycle()
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (signed != null) {
-                        activeDocument = signed
-                        snackbarHostState.showSnackbar(s.savedSuccess)
-                    }
-                }
+                vm.signDocument(
+                    doc = doc,
+                    sigBitmap = sigBmp,
+                    pageIndex = pageIdx,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             },
             onApplyWatermark = { doc, wm ->
-                scope.launch {
-                    isBusy = true
-                    val wmDoc = repository.saveWatermarkedDocument(doc, wm)
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (wmDoc != null) {
-                        activeDocument = wmDoc
-                        snackbarHostState.showSnackbar(s.savedSuccess)
-                    }
-                }
+                vm.watermarkDocument(
+                    doc = doc,
+                    text = wm,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             },
             onSavePageOrder = { doc, indices, asNewCopy ->
-                scope.launch {
-                    isBusy = true
-                    val edited = repository.saveEditedPagesDocument(doc, indices, asNewCopy)
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (edited != null) {
-                        activeDocument = edited
-                        snackbarHostState.showSnackbar(s.savedSuccess)
-                    }
-                }
+                vm.editPages(
+                    doc = doc,
+                    indices = indices,
+                    asNewCopy = asNewCopy,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             },
             onUpdatePin = { doc, pin ->
-                scope.launch {
-                    documents = repository.updateDocumentPin(doc.id, pin)
-                    activeDocument = documents.find { it.id == doc.id }
-                    snackbarHostState.showSnackbar(if (pin == null) s.pinRemoved else s.savedSuccess)
+                vm.updatePin(doc.id, pin) { removed ->
+                    scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
                 }
             },
-            onOpenShareSheet = { shareSheetDoc = it },
-            onExportWord = { exportWordAndShare(it) },
-            onExportExcel = { exportExcelAndShare(it) },
-            onSaveToGallery = { saveDocToGallery(it) },
-            onExportLongImage = { exportLongImageAndShare(it) },
-            onSaveToDownloads = { saveDocToDownloads(it) },
-            onDeleteDocument = { doc ->
-                scope.launch {
-                    documents = repository.deleteDocuments(setOf(doc.id))
-                    activeDocument = null
-                }
-            }
+            onOpenShareSheet = { shareSheetDocId = it.id },
+            onExportWord = ::exportWordAndShare,
+            onExportExcel = ::exportExcelAndShare,
+            onSaveToGallery = { requestStorageExport(PendingStorageAction.GALLERY_IMAGES, it) },
+            onExportLongImage = { requestStorageExport(PendingStorageAction.LONG_IMAGE, it) },
+            onSaveToDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, it) },
+            onDeleteDocument = { vm.deleteDocuments(setOf(it.id)) }
         )
     } else {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             floatingActionButton = {
-                if (selectedTab != 3) {
+                if (state.selectedTab != 3) {
                     FloatingActionButton(
                         onClick = { launchDocumentScanner(ScanModeRequest.DOCUMENT) },
                         shape = CircleShape,
@@ -593,26 +468,26 @@ private fun BestScanApp(
             bottomBar = {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                     NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
+                        selected = state.selectedTab == 0,
+                        onClick = { vm.selectTab(0) },
                         icon = { Icon(Icons.Default.Home, contentDescription = s.navHome) },
                         label = { Text(s.navHome) }
                     )
                     NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
+                        selected = state.selectedTab == 1,
+                        onClick = { vm.selectTab(1) },
                         icon = { Icon(Icons.Default.Folder, contentDescription = s.navFiles) },
                         label = { Text(s.navFiles) }
                     )
                     NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
+                        selected = state.selectedTab == 2,
+                        onClick = { vm.selectTab(2) },
                         icon = { Icon(Icons.Default.Apps, contentDescription = s.navTools) },
                         label = { Text(s.navTools) }
                     )
                     NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
+                        selected = state.selectedTab == 3,
+                        onClick = { vm.selectTab(3) },
                         icon = { Icon(Icons.Default.Person, contentDescription = s.navMe) },
                         label = { Text(s.navMe) }
                     )
@@ -624,82 +499,66 @@ private fun BestScanApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (isBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (state.isBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
                 Box(modifier = Modifier.weight(1f)) {
-                    when (selectedTab) {
+                    when (state.selectedTab) {
                         0 -> HomeTab(
-                            documents = documents,
-                            currentLanguage = language,
-                            onCycleLanguage = {
-                                val list = AppLanguage.entries
-                                val next = list[(list.indexOf(language) + 1) % list.size]
-                                onLanguageChange(next)
-                            },
+                            documents = state.documents,
+                            currentLanguage = state.language,
+                            onCycleLanguage = vm::cycleLanguage,
                             onSmartScan = { launchDocumentScanner(ScanModeRequest.DOCUMENT) },
-                            onOpenToolsTab = { selectedTab = 2 },
-                            onOpenFilesTab = { selectedTab = 1 },
+                            onOpenToolsTab = { vm.selectTab(2) },
+                            onOpenFilesTab = { vm.selectTab(1) },
                             onImportImages = { handleToolAction(ToolAction.IMPORT_IMAGES) },
                             onImportFiles = { handleToolAction(ToolAction.IMPORT_FILES) },
                             onScanIdCard = { handleToolAction(ToolAction.ID_CARDS) },
                             onQuickOcr = { handleToolAction(ToolAction.EXTRACT_TEXT) },
                             onScanQr = { handleToolAction(ToolAction.SCAN_QR) },
-                            onOpenDocument = { doc -> requireUnlocked(doc) { activeDocument = it } },
-                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDoc = it } },
-                            onExportWord = { doc -> requireUnlocked(doc) { exportWordAndShare(it) } }
+                            onOpenDocument = { doc -> requireUnlocked(doc) { vm.openActiveDocument(it) } },
+                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDocId = it.id } },
+                            onExportWord = { doc -> requireUnlocked(doc, ::exportWordAndShare) }
                         )
 
                         1 -> FilesTab(
-                            documents = documents,
-                            folders = folders,
+                            documents = state.documents,
+                            folders = state.folders,
                             onImportFiles = { handleToolAction(ToolAction.IMPORT_FILES) },
                             onImportImages = { handleToolAction(ToolAction.IMPORT_IMAGES) },
-                            onCreateFolder = { name ->
-                                scope.launch { folders = repository.createFolder(name) }
-                            },
-                            onOpenDocument = { doc -> requireUnlocked(doc) { activeDocument = it } },
-                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDoc = it } },
+                            onCreateFolder = vm::createFolder,
+                            onOpenDocument = { doc -> requireUnlocked(doc) { vm.openActiveDocument(it) } },
+                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDocId = it.id } },
                             onRenameDocument = { doc, newName ->
-                                requireUnlocked(doc) { authorized ->
-                                    scope.launch { documents = repository.renameDocument(authorized.id, newName) }
-                                }
+                                requireUnlocked(doc) { vm.renameDocument(it.id, newName) }
                             },
                             onDeleteDocuments = { ids ->
-                                val targets = documents.filter { ids.contains(it.id) }
-                                requireAllUnlocked(targets) {
-                                    scope.launch { documents = repository.deleteDocuments(ids) }
-                                }
+                                val targets = state.documents.filter { ids.contains(it.id) }
+                                requireAllUnlocked(targets) { vm.deleteDocuments(ids) }
                             },
                             onMoveToFolder = { ids, folderId ->
-                                val targets = documents.filter { ids.contains(it.id) }
-                                requireAllUnlocked(targets) {
-                                    scope.launch { documents = repository.moveDocumentsToFolder(ids, folderId) }
-                                }
+                                val targets = state.documents.filter { ids.contains(it.id) }
+                                requireAllUnlocked(targets) { vm.moveDocumentsToFolder(ids, folderId) }
                             },
                             onMergeDocuments = { docsToMerge, name ->
                                 requireAllUnlocked(docsToMerge) {
-                                    scope.launch {
-                                        isBusy = true
-                                        val merged = repository.mergeDocuments(docsToMerge, name)
-                                        documents = repository.loadDocuments()
-                                        isBusy = false
-                                        if (merged != null) {
-                                            activeDocument = merged
-                                            snackbarHostState.showSnackbar(s.savedSuccess)
-                                        }
-                                    }
+                                    vm.mergeDocuments(
+                                        docsToMerge = docsToMerge,
+                                        mergedName = name,
+                                        onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                                        onError = ::showError
+                                    )
                                 }
                             }
                         )
 
-                        2 -> ToolsTab(onToolClick = { handleToolAction(it) })
+                        2 -> ToolsTab(onToolClick = ::handleToolAction)
 
                         3 -> MeTab(
-                            documents = documents,
-                            currentLanguage = language,
-                            currentTheme = themeMode,
-                            onSelectLanguage = onLanguageChange,
-                            onSelectTheme = onThemeChange,
+                            documents = state.documents,
+                            currentLanguage = state.language,
+                            currentTheme = state.themeMode,
+                            onSelectLanguage = vm::setLanguage,
+                            onSelectTheme = vm::setThemeMode,
                             onPrintQuick = { handleToolAction(ToolAction.PRINT) }
                         )
                     }
@@ -708,27 +567,33 @@ private fun BestScanApp(
         }
     }
 
-    // Global Smart Share Sheet
-    shareSheetDoc?.let { doc ->
+    vm.findDocumentById(shareSheetDocId)?.let { doc ->
         SmartShareBottomSheet(
             document = doc,
-            onDismiss = { shareSheetDoc = null },
-            onSharePdf = { PdfTools.sharePdf(activity, File(doc.pdfPath), doc.name) },
-            onShareImages = {
+            onDismiss = { shareSheetDocId = null },
+            onSharePdf = {
                 scope.launch {
-                    isBusy = true
-                    withContext(Dispatchers.IO) { PdfTools.sharePdfAsImages(activity, File(doc.pdfPath), doc.name) }
-                    isBusy = false
+                    val ok = withContext(Dispatchers.IO) {
+                        PdfTools.sharePdf(activity, File(doc.pdfPath), doc.name)
+                    }
+                    if (!ok) showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
             },
-            onShareLongImage = { exportLongImageAndShare(doc) },
+            onShareImages = {
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        PdfTools.sharePdfAsImages(activity, File(doc.pdfPath), doc.name)
+                    }
+                    if (!ok) showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                }
+            },
+            onShareLongImage = { requestStorageExport(PendingStorageAction.LONG_IMAGE, doc) },
             onShareWord = { exportWordAndShare(doc) },
             onShareExcel = { exportExcelAndShare(doc) },
-            onSaveDownloads = { saveDocToDownloads(doc) }
+            onSaveDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, doc) }
         )
     }
 
-    // Centralized PIN verification for ANY gated action (single or multi-select batch)
     pendingLockChallenge?.let { challenge ->
         val docToVerify = challenge.currentDoc
         PinDialog(
@@ -740,98 +605,95 @@ private fun BestScanApp(
             onSuccess = {
                 val next = challenge.advanceOrFinish()
                 pendingLockChallenge = next
-                if (next == null) {
-                    challenge.onAllUnlocked()
+                if (next == null) challenge.onAllUnlocked()
+            }
+        )
+    }
+
+    pendingToolName?.let { actionName ->
+        val action = runCatching { ToolAction.valueOf(actionName) }.getOrNull()
+        if (action != null) {
+            DocumentPickerDialog(
+                title = s.selectDocument,
+                documents = state.documents,
+                onDismiss = { pendingToolName = null },
+                onPicked = { picked ->
+                    pendingToolName = null
+                    executeToolOnDocument(action, picked)
                 }
-            }
-        )
+            )
+        }
     }
 
-    // Document picker when launching a document tool from ToolsTab
-    pendingToolForPicker?.let { action ->
-        DocumentPickerDialog(
-            title = s.selectDocument,
-            documents = documents,
-            onDismiss = { pendingToolForPicker = null },
-            onPicked = { picked ->
-                pendingToolForPicker = null
-                executeToolOnDocument(action, picked)
-            }
-        )
-    }
-
-    docForWatermark?.let { doc ->
+    vm.findDocumentById(docForWatermarkId)?.let { doc ->
         WatermarkDialog(
-            onDismiss = { docForWatermark = null },
+            onDismiss = { docForWatermarkId = null },
             onApply = { wm ->
-                docForWatermark = null
-                scope.launch {
-                    isBusy = true
-                    val res = repository.saveWatermarkedDocument(doc, wm)
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (res != null) activeDocument = res
-                }
+                docForWatermarkId = null
+                vm.watermarkDocument(
+                    doc = doc,
+                    text = wm,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             }
         )
     }
 
-    docForSignature?.let { doc ->
+    vm.findDocumentById(docForSignatureId)?.let { doc ->
         SignatureDialog(
-            onDismiss = { docForSignature = null },
+            onDismiss = { docForSignatureId = null },
             onSignatureConfirmed = { bmp ->
-                docForSignature = null
-                scope.launch {
-                    isBusy = true
-                    val res = repository.saveSignedDocument(doc, bmp, (doc.pageCount - 1).coerceAtLeast(0))
-                    bmp.recycle()
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (res != null) activeDocument = res
-                }
+                docForSignatureId = null
+                vm.signDocument(
+                    doc = doc,
+                    sigBitmap = bmp,
+                    pageIndex = (doc.pageCount - 1).coerceAtLeast(0),
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             }
         )
     }
 
-    docForPageEditor?.let { doc ->
+    vm.findDocumentById(docForPageEditorId)?.let { doc ->
         PageEditorDialog(
             pageCount = doc.pageCount.coerceAtLeast(1),
-            onDismiss = { docForPageEditor = null },
+            onDismiss = { docForPageEditorId = null },
             onSaveOrder = { order ->
-                docForPageEditor = null
-                scope.launch {
-                    isBusy = true
-                    val res = repository.saveEditedPagesDocument(doc, order, asNewCopy = false)
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (res != null) activeDocument = res
-                }
+                docForPageEditorId = null
+                vm.editPages(
+                    doc = doc,
+                    indices = order,
+                    asNewCopy = false,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             },
             onExtractPages = { picked ->
-                docForPageEditor = null
-                scope.launch {
-                    isBusy = true
-                    val res = repository.saveEditedPagesDocument(doc, picked, asNewCopy = true)
-                    documents = repository.loadDocuments()
-                    isBusy = false
-                    if (res != null) activeDocument = res
-                }
+                docForPageEditorId = null
+                vm.editPages(
+                    doc = doc,
+                    indices = picked,
+                    asNewCopy = true,
+                    onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                    onError = ::showError
+                )
             }
         )
     }
 
-    docForPinSetup?.let { doc ->
+    vm.findDocumentById(docForPinSetupId)?.let { doc ->
         PinDialog(
             docId = doc.id,
             isSettingNewPin = true,
             storedPinHash = doc.pinHash,
             documentName = doc.name,
-            onDismiss = { docForPinSetup = null },
+            onDismiss = { docForPinSetupId = null },
             onSuccess = { newPin ->
-                docForPinSetup = null
-                scope.launch {
-                    documents = repository.updateDocumentPin(doc.id, newPin)
-                    snackbarHostState.showSnackbar(if (newPin == null) s.pinRemoved else s.savedSuccess)
+                docForPinSetupId = null
+                vm.updatePin(doc.id, newPin) { removed ->
+                    scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
                 }
             }
         )
@@ -842,7 +704,12 @@ private fun BestScanApp(
             onDismissRequest = { quickOcrResult = null },
             title = { Text(s.ocrTitle) },
             text = {
-                Column(modifier = Modifier.fillMaxWidth().height(260.dp).verticalScroll(rememberScrollState())) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(260.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
                     Text(text)
                 }
             },
@@ -864,7 +731,9 @@ private fun BestScanApp(
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
-                        activity.startActivity(Intent.createChooser(send, s.share))
+                        if (!PdfTools.safeStartActivity(activity, Intent.createChooser(send, s.share))) {
+                            showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                        }
                     }) { Text(s.share) }
                     TextButton(onClick = { quickOcrResult = null }) { Text(s.close) }
                 }

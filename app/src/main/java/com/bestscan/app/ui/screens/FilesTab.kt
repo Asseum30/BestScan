@@ -113,7 +113,7 @@ fun FilesTab(
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var moveTargetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showMergeDialog by remember { mutableStateOf(false) }
-    var mergeNameInput by remember { mutableStateOf("BestScan Merged") }
+    var mergeNameInput by remember(s.defaultMergedName) { mutableStateOf(s.defaultMergedName) }
 
     val visibleDocs = remember(documents, searchQuery, selectedFolderId, sortOption) {
         documents
