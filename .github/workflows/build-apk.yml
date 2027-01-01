@@ -107,9 +107,9 @@ jobs:
             ## BestScan v${{ needs.build.outputs.version }} — Signed Release APK
 
             > **Important Upgrade Notice / تنبيه مهم قبل التحديث:**
-            > If you previously installed `v1.0.0` (which was signed with an ephemeral debug key), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
-            > **Please export/back up all your scanned documents first** (Share PDF / Save to Downloads) before uninstalling `v1.0.0`. All future updates after this release will install smoothly in place without uninstalling.
+            > If you previously installed `v1.0.0` or `v2.0.0` (which were signed with ephemeral debug keys), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
+            > **Please export/back up all your scanned documents first** (Share PDF / Save to Downloads) before uninstalling `v1.0.0` or `v2.0.0`. All future updates after this release will install smoothly in place without uninstalling.
             >
-            > **تنبيه لمستخدمي الإصدار `v1.0.0`:** لأن الإصدار الأول كان موقّعاً بمفتاح تطوير مؤقت، يتطلب التحديث لهذا الإصدار الموقّع رسمياً **حذف النسخة القديمة وتثبيت هذه النسخة لمرة واحدة فقط**. **يُرجى تصدير/حفظ مستنداتك المهمة أولاً** (مشاركة PDF أو حفظ في التنزيلات) قبل حذف `v1.0.0`؛ وبعد ذلك ستُثبّت جميع التحديثات المستقبلية فوقها مباشرة بدون حذف.
+            > **تنبيه لمستخدمي الإصدارين `v1.0.0` و `v2.0.0`:** لأن الإصدارين السابقين كانا موقّعين بمفاتيح تطوير مؤقتة، يتطلب التحديث لهذا الإصدار الموقّع رسمياً **حذف النسخة القديمة وتثبيت هذه النسخة لمرة واحدة فقط**. **يُرجى تصدير/حفظ جميع مستنداتك المهمة أولاً** (مشاركة PDF أو حفظ في التنزيلات) قبل حذف `v1.0.0` أو `v2.0.0`؛ وبعد ذلك ستُثبّت جميع التحديثات المستقبلية فوقها مباشرة بدون حذف.
           files: ${{ needs.build.outputs.apk_name }}
           make_latest: true
