@@ -8,7 +8,6 @@ import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.DocumentCrypto
 import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
-import com.bestscan.app.util.PinManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -33,6 +32,7 @@ class DocumentRepository(private val context: Context) {
         }
 
     private val store: MetadataStore by lazy { MetadataStore(docsDir) }
+    private val pinCrypto: PinCryptoCoordinator by lazy { PinCryptoCoordinator(store, DocumentCrypto) }
 
     val hasCorruptedMetadata: Boolean
         get() = store.isMetadataCorrupted || store.isFoldersCorrupted
@@ -46,19 +46,9 @@ class DocumentRepository(private val context: Context) {
     private fun displayStamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    private fun encryptFilesIfLocked(pdfFile: File, thumbFile: File?, isLocked: Boolean) {
-        if (!isLocked) return
-        DocumentCrypto.encryptFileInPlace(pdfFile)
-        if (thumbFile != null && thumbFile.exists()) {
-            DocumentCrypto.encryptFileInPlace(thumbFile)
-        }
-    }
-
-    private fun decryptFiles(pdfFile: File, thumbFile: File?) {
-        DocumentCrypto.decryptFileInPlace(pdfFile)
-        if (thumbFile != null && thumbFile.exists()) {
-            DocumentCrypto.decryptFileInPlace(thumbFile)
-        }
+    private fun encryptFilesIfLocked(pdfFile: File, thumbFile: File?, isLocked: Boolean): Boolean {
+        if (!isLocked) return true
+        return pinCrypto.encryptFilesAtomically(pdfFile, thumbFile)
     }
 
     private inline fun <T> withReadablePdf(doc: ScannedDocument, block: (File) -> T): T {
@@ -129,7 +119,12 @@ class DocumentRepository(private val context: Context) {
         val actualPages = pageCount.takeIf { it > 0 } ?: PdfTools.getPdfPageCount(pdfFile).coerceAtLeast(1)
 
         if (!pinHash.isNullOrBlank()) {
-            encryptFilesIfLocked(pdfFile, if (hasThumb) thumbFile else null, isLocked = true)
+            val encrypted = encryptFilesIfLocked(pdfFile, if (hasThumb) thumbFile else null, isLocked = true)
+            if (!encrypted) {
+                pdfFile.delete()
+                if (hasThumb) thumbFile.delete()
+                return null
+            }
         }
 
         val newDoc = ScannedDocument(
@@ -240,24 +235,33 @@ class DocumentRepository(private val context: Context) {
         }
         if (totalPages == 0 || !newPdf.exists()) return@withContext null
 
-        val thumbFile = doc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${doc.id}.jpg")
-        val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
+        val newThumbFile = File(docsDir, "thumb_${doc.id}_$stamp.jpg")
+        val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
         if (doc.isLocked) {
-            encryptFilesIfLocked(newPdf, if (hasThumb) thumbFile else null, isLocked = true)
+            val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
+            if (!encrypted) {
+                newPdf.delete()
+                if (hasThumb) newThumbFile.delete()
+                return@withContext null
+            }
         }
 
         val updatedDoc = doc.copy(
             pdfPath = newPdf.absolutePath,
-            thumbnailPath = if (hasThumb) thumbFile.absolutePath else null,
+            thumbnailPath = if (hasThumb) newThumbFile.absolutePath else doc.thumbnailPath,
             pageCount = totalPages,
             fileSizeBytes = newPdf.length()
         )
         val res = store.mutateDocuments { list -> list.map { if (it.id == doc.id) updatedDoc else it } }
         if (res is StorageReadResult.Success) {
             File(doc.pdfPath).delete()
+            if (hasThumb && doc.thumbnailPath != null && doc.thumbnailPath != newThumbFile.absolutePath) {
+                File(doc.thumbnailPath).delete()
+            }
             updatedDoc
         } else {
             newPdf.delete()
+            if (hasThumb) newThumbFile.delete()
             null
         }
     }
@@ -325,23 +329,32 @@ class DocumentRepository(private val context: Context) {
                 pinHash = LockPolicy.inheritedPinHash(listOf(sourceDoc))
             )
         } else {
-            val thumbFile = sourceDoc.thumbnailPath?.let { File(it) } ?: File(docsDir, "thumb_${sourceDoc.id}.jpg")
-            val hasThumb = PdfTools.generateThumbnail(newPdf, thumbFile)
+            val newThumbFile = File(docsDir, "thumb_${sourceDoc.id}_$stamp.jpg")
+            val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile)
             if (sourceDoc.isLocked) {
-                encryptFilesIfLocked(newPdf, if (hasThumb) thumbFile else null, isLocked = true)
+                val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
+                if (!encrypted) {
+                    newPdf.delete()
+                    if (hasThumb) newThumbFile.delete()
+                    return@withContext null
+                }
             }
             val updated = sourceDoc.copy(
                 pdfPath = newPdf.absolutePath,
-                thumbnailPath = if (hasThumb) thumbFile.absolutePath else null,
+                thumbnailPath = if (hasThumb) newThumbFile.absolutePath else sourceDoc.thumbnailPath,
                 pageCount = count,
                 fileSizeBytes = newPdf.length()
             )
             val res = store.mutateDocuments { list -> list.map { if (it.id == sourceDoc.id) updated else it } }
             if (res is StorageReadResult.Success) {
                 File(sourceDoc.pdfPath).delete()
+                if (hasThumb && sourceDoc.thumbnailPath != null && sourceDoc.thumbnailPath != newThumbFile.absolutePath) {
+                    File(sourceDoc.thumbnailPath).delete()
+                }
                 updated
             } else {
                 newPdf.delete()
+                if (hasThumb) newThumbFile.delete()
                 null
             }
         }
@@ -399,30 +412,9 @@ class DocumentRepository(private val context: Context) {
             (res as? StorageReadResult.Success)?.data ?: loadDocuments()
         }
 
-    suspend fun updateDocumentPin(id: String, rawPin: String?): List<ScannedDocument> =
+    suspend fun updateDocumentPin(id: String, rawPin: String?): PinUpdateResult =
         withContext(Dispatchers.IO) {
-            val hashed = rawPin?.takeIf { it.isNotBlank() }?.let { PinManager.hashPin(it) }
-            val currentDocs = loadDocuments()
-            val target = currentDocs.find { it.id == id }
-            if (target != null) {
-                val pdfFile = File(target.pdfPath)
-                val thumbFile = target.thumbnailPath?.let { File(it) }
-                if (hashed != null) {
-                    encryptFilesIfLocked(pdfFile, thumbFile, isLocked = true)
-                } else {
-                    decryptFiles(pdfFile, thumbFile)
-                }
-            }
-            val res = store.mutateDocuments { list ->
-                list.map { doc ->
-                    if (doc.id == id) {
-                        doc.copy(pinHash = hashed, fileSizeBytes = File(doc.pdfPath).length())
-                    } else {
-                        doc
-                    }
-                }
-            }
-            (res as? StorageReadResult.Success)?.data ?: loadDocuments()
+            pinCrypto.updateDocumentPin(id, rawPin)
         }
 
     suspend fun deleteDocuments(ids: Set<String>): List<ScannedDocument> =

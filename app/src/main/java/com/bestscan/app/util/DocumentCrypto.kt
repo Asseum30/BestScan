@@ -16,6 +16,12 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+interface FileCryptoOperations {
+    fun isEncrypted(file: File): Boolean
+    fun encryptFileInPlace(file: File): Boolean
+    fun decryptFileInPlace(file: File): Boolean
+}
+
 /**
  * Hardware-backed Android Keystore AES-256-GCM streaming file encryption for locked documents
  * and their thumbnails.
@@ -23,7 +29,7 @@ import javax.crypto.spec.GCMParameterSpec
  * File format: [6-byte magic "BSENC1"][12-byte GCM IV][AES-256-GCM ciphertext + 128-bit auth tag]
  * Streams in 16 KB chunks so large PDFs are encrypted/decrypted without loading them into RAM.
  */
-object DocumentCrypto {
+object DocumentCrypto : FileCryptoOperations {
 
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
     private const val KEY_ALIAS = "bestscan_locked_docs_aes256_v1"
@@ -51,7 +57,7 @@ object DocumentCrypto {
         return keyGen.generateKey()
     }
 
-    fun isEncrypted(file: File): Boolean {
+    override fun isEncrypted(file: File): Boolean {
         if (!file.exists() || file.length() < MAGIC_HEADER.size + IV_SIZE_BYTES) return false
         return try {
             val buf = ByteArray(MAGIC_HEADER.size)
@@ -68,7 +74,7 @@ object DocumentCrypto {
      * Encrypts [file] atomically in place using Android Keystore AES-256-GCM.
      * Safe no-op if the file is already encrypted.
      */
-    fun encryptFileInPlace(file: File): Boolean {
+    override fun encryptFileInPlace(file: File): Boolean {
         if (!file.exists()) return false
         if (isEncrypted(file)) return true
         val tmp = File(file.parentFile, "${file.name}.enc.tmp")
@@ -87,7 +93,7 @@ object DocumentCrypto {
      * Decrypts [file] atomically back to plaintext in place (used when user removes PIN lock).
      * Safe no-op if the file is already plaintext.
      */
-    fun decryptFileInPlace(file: File): Boolean {
+    override fun decryptFileInPlace(file: File): Boolean {
         if (!file.exists()) return false
         if (!isEncrypted(file)) return true
         val tmp = File(file.parentFile, "${file.name}.dec.tmp")

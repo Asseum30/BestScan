@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.bestscan.app.data.DocumentRepository
+import com.bestscan.app.data.PinUpdateResult
 import com.bestscan.app.data.PreferencesManager
 import com.bestscan.app.domain.DocumentUseCases
 import com.bestscan.app.domain.OperationErrorKind
@@ -289,10 +290,32 @@ class BestScanViewModel(
         }
     }
 
-    fun updatePin(id: String, rawPin: String?, onDone: (Boolean) -> Unit) = runBusy {
-        val docs = repository.updateDocumentPin(id, rawPin)
-        _uiState.update { it.copy(documents = docs) }
-        onDone(rawPin == null)
+    fun updatePin(
+        id: String,
+        rawPin: String?,
+        onDone: (Boolean) -> Unit,
+        onError: (OperationErrorKind) -> Unit
+    ) = runBusy {
+        when (val result = repository.updateDocumentPin(id, rawPin)) {
+            is PinUpdateResult.Success -> {
+                _uiState.update { it.copy(documents = result.documents) }
+                onDone(result.pinRemoved)
+            }
+            is PinUpdateResult.Failure -> {
+                _uiState.update {
+                    it.copy(
+                        documents = result.documents,
+                        metadataCorrupted = it.metadataCorrupted || result.storageCorrupted
+                    )
+                }
+                val kind = if (result.storageCorrupted) {
+                    OperationErrorKind.METADATA_CORRUPTED
+                } else {
+                    OperationErrorKind.GENERIC
+                }
+                onError(kind)
+            }
+        }
     }
 
     fun moveDocumentsToFolder(ids: Set<String>, folderId: String?) {

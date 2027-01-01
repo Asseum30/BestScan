@@ -438,9 +438,14 @@ private fun BestScanAppHost(
                 )
             },
             onUpdatePin = { doc, pin ->
-                vm.updatePin(doc.id, pin) { removed ->
-                    scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
-                }
+                vm.updatePin(
+                    id = doc.id,
+                    rawPin = pin,
+                    onDone = { removed ->
+                        scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
+                    },
+                    onError = ::showError
+                )
             },
             onOpenShareSheet = { shareSheetDocId = it.id },
             onExportWord = ::exportWordAndShare,
@@ -692,9 +697,14 @@ private fun BestScanAppHost(
             onDismiss = { docForPinSetupId = null },
             onSuccess = { newPin ->
                 docForPinSetupId = null
-                vm.updatePin(doc.id, newPin) { removed ->
-                    scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
-                }
+                vm.updatePin(
+                    id = doc.id,
+                    rawPin = newPin,
+                    onDone = { removed ->
+                        scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
+                    },
+                    onError = ::showError
+                )
             }
         )
     }
