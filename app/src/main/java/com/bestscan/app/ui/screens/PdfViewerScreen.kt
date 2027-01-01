@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -59,7 +58,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -90,9 +88,7 @@ import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.OcrHelper
 import com.bestscan.app.util.PdfTools
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -120,8 +116,10 @@ fun PdfViewerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var pages by remember(document.id, document.pdfPath) { mutableStateOf<List<Bitmap>>(emptyList()) }
-    var isLoadingPages by remember(document.id, document.pdfPath) { mutableStateOf(true) }
+    val pageLoader = remember(document.id, document.pdfPath, document.pageCount) {
+        com.bestscan.app.util.PdfPageLoader(File(document.pdfPath))
+    }
+    val totalPages = pageLoader.pageCount
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
@@ -135,18 +133,9 @@ fun PdfViewerScreen(
     var isExtractingText by remember { mutableStateOf(false) }
     var extractedText by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(document.id, document.pdfPath, document.pageCount) {
-        isLoadingPages = true
-        val loaded = withContext(Dispatchers.IO) {
-            PdfTools.renderPdfPages(File(document.pdfPath), maxWidth = 1100)
-        }
-        pages = loaded
-        isLoadingPages = false
-    }
-
-    DisposableEffect(document.id, document.pdfPath) {
+    DisposableEffect(pageLoader) {
         onDispose {
-            pages.forEach { if (!it.isRecycled) it.recycle() }
+            pageLoader.close()
         }
     }
 
@@ -220,61 +209,36 @@ fun PdfViewerScreen(
                 .padding(innerPadding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            when {
-                isLoadingPages -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                pages.isEmpty() -> Text(s.errorGeneric, modifier = Modifier.align(Alignment.Center))
-                else -> {
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        itemsIndexed(pages) { index, bitmap ->
-                            Card(
-                                shape = RoundedCornerShape(12.dp),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
-                                colors = CardDefaults.cardColors(containerColor = Color.White)
-                            ) {
-                                Box {
-                                    Image(
-                                        bitmap = bitmap.asImageBitmap(),
-                                        contentDescription = "${index + 1}/${pages.size}",
-                                        contentScale = ContentScale.FillWidth,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    Surface(
-                                        color = Color.Black.copy(alpha = 0.6f),
-                                        shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier
-                                            .align(Alignment.TopStart)
-                                            .padding(10.dp)
-                                    ) {
-                                        Text(
-                                            text = "${index + 1}/${pages.size}",
-                                            color = Color.White,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
+            if (totalPages == 0) {
+                Text(s.errorGeneric, modifier = Modifier.align(Alignment.Center))
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(count = totalPages, key = { idx -> "${document.pdfPath}_$idx" }) { index ->
+                        LazyPdfPageCard(
+                            loader = pageLoader,
+                            pageIndex = index,
+                            totalPages = totalPages
+                        )
+                    }
 
-                        // "+ Add" dashed card below the last page (exact match to Screenshot 7!)
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(74.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
-                                    .clickable { onAddPagesFromCamera(document) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(s.add, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
-                                }
+                    // "+ Add" dashed card below the last page
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(74.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(1.5.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+                                .clickable { onAddPagesFromCamera(document) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(s.add, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -408,7 +372,7 @@ fun PdfViewerScreen(
             onDismiss = { showSignatureDialog = false },
             onSignatureConfirmed = { bmp ->
                 showSignatureDialog = false
-                onSignDocument(document, bmp, (pages.size - 1).coerceAtLeast(0))
+                onSignDocument(document, bmp, (totalPages - 1).coerceAtLeast(0))
             }
         )
     }
@@ -425,7 +389,7 @@ fun PdfViewerScreen(
 
     if (showPageEditorDialog) {
         PageEditorDialog(
-            pageCount = pages.size.coerceAtLeast(1),
+            pageCount = totalPages.coerceAtLeast(1),
             onDismiss = { showPageEditorDialog = false },
             onSaveOrder = { newOrder ->
                 showPageEditorDialog = false
@@ -484,6 +448,61 @@ fun PdfViewerScreen(
             },
             dismissButton = { TextButton(onClick = { showRenameDialog = false }) { Text(s.cancel) } }
         )
+    }
+}
+
+@Composable
+private fun LazyPdfPageCard(
+    loader: com.bestscan.app.util.PdfPageLoader,
+    pageIndex: Int,
+    totalPages: Int
+) {
+    var bitmap by remember(loader, pageIndex) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(loader, pageIndex) {
+        bitmap = loader.loadPage(pageIndex, maxWidth = 1100)
+    }
+
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            val rendered = bitmap
+            if (rendered != null) {
+                Image(
+                    bitmap = rendered.asImageBitmap(),
+                    contentDescription = "${pageIndex + 1}/$totalPages",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+            Surface(
+                color = Color.Black.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = "${pageIndex + 1}/$totalPages",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
     }
 }
 

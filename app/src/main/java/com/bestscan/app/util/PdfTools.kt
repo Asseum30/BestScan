@@ -91,26 +91,44 @@ object PdfTools {
         }
     }
 
-    fun renderPdfPages(pdfFile: File, maxWidth: Int = 1200): List<Bitmap> {
-        val pages = mutableListOf<Bitmap>()
-        if (!pdfFile.exists()) return pages
-
+    /**
+     * Streams a PDF one page at a time, immediately recycling each page's Bitmap after [onPage] finishes
+     * so large multi-page PDFs never trigger OutOfMemoryError.
+     */
+    fun forEachRenderedPage(
+        pdfFile: File,
+        maxWidth: Int = 1200,
+        onPage: (pageIndex: Int, totalPages: Int, bitmap: Bitmap) -> Unit
+    ): Int {
+        if (!pdfFile.exists()) return 0
+        var processed = 0
         ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
             PdfRenderer(fd).use { renderer ->
-                for (index in 0 until renderer.pageCount) {
-                    renderer.openPage(index).use { page ->
-                        val scale = maxWidth.toFloat() / page.width.coerceAtLeast(1)
-                        val width = (page.width * scale).toInt().coerceAtLeast(1)
-                        val height = (page.height * scale).toInt().coerceAtLeast(1)
-                        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                        Canvas(bitmap).drawColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        pages.add(bitmap)
+                val total = renderer.pageCount
+                for (index in 0 until total) {
+                    val bitmap = renderSinglePage(renderer, index, maxWidth)
+                    try {
+                        onPage(index, total, bitmap)
+                        processed++
+                    } finally {
+                        bitmap.recycle()
                     }
                 }
             }
         }
-        return pages
+        return processed
+    }
+
+    private fun renderSinglePage(renderer: PdfRenderer, pageIndex: Int, maxWidth: Int): Bitmap {
+        return renderer.openPage(pageIndex).use { page ->
+            val scale = maxWidth.toFloat() / page.width.coerceAtLeast(1)
+            val width = (page.width * scale).toInt().coerceAtLeast(1)
+            val height = (page.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                Canvas(bmp).drawColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
+        }
     }
 
     private fun decodeScaledBitmap(context: Context, uri: Uri, maxDim: Int = 1600): Bitmap? {
@@ -295,38 +313,39 @@ object PdfTools {
         newImageUris: List<Uri>,
         outputPdf: File
     ): Int {
-        val existingPages = renderPdfPages(existingPdf, maxWidth = A4_WIDTH)
         val pdfDocument = PdfDocument()
         var pageNum = 0
 
         try {
-            existingPages.forEach { bmp ->
+            forEachRenderedPage(existingPdf, maxWidth = A4_WIDTH) { _, _, bmp ->
                 pageNum++
                 val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, pageNum).create()
                 val page = pdfDocument.startPage(pageInfo)
                 page.canvas.drawColor(Color.WHITE)
                 page.canvas.drawBitmap(bmp, 0f, 0f, null)
                 pdfDocument.finishPage(page)
-                bmp.recycle()
             }
 
             newImageUris.forEach { uri ->
                 val bmp = decodeScaledBitmap(context, uri) ?: return@forEach
-                pageNum++
-                val pageInfo = PdfDocument.PageInfo.Builder(A4_WIDTH, A4_HEIGHT, pageNum).create()
-                val page = pdfDocument.startPage(pageInfo)
-                val canvas = page.canvas
-                canvas.drawColor(Color.WHITE)
+                try {
+                    pageNum++
+                    val pageInfo = PdfDocument.PageInfo.Builder(A4_WIDTH, A4_HEIGHT, pageNum).create()
+                    val page = pdfDocument.startPage(pageInfo)
+                    val canvas = page.canvas
+                    canvas.drawColor(Color.WHITE)
 
-                val margin = 40f
-                val scale = min((A4_WIDTH - margin * 2) / bmp.width, (A4_HEIGHT - margin * 2) / bmp.height)
-                val drawW = bmp.width * scale
-                val drawH = bmp.height * scale
-                val left = (A4_WIDTH - drawW) / 2f
-                val top = (A4_HEIGHT - drawH) / 2f
-                canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), Paint(Paint.FILTER_BITMAP_FLAG))
-                pdfDocument.finishPage(page)
-                bmp.recycle()
+                    val margin = 40f
+                    val scale = min((A4_WIDTH - margin * 2) / bmp.width, (A4_HEIGHT - margin * 2) / bmp.height)
+                    val drawW = bmp.width * scale
+                    val drawH = bmp.height * scale
+                    val left = (A4_WIDTH - drawW) / 2f
+                    val top = (A4_HEIGHT - drawH) / 2f
+                    canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), Paint(Paint.FILTER_BITMAP_FLAG))
+                    pdfDocument.finishPage(page)
+                } finally {
+                    bmp.recycle()
+                }
             }
 
             if (pageNum > 0) {
@@ -339,13 +358,10 @@ object PdfTools {
     }
 
     fun applyTimestampToPdf(sourcePdf: File, outputPdf: File): Int {
-        val renderedPages = renderPdfPages(sourcePdf, maxWidth = A4_WIDTH)
-        if (renderedPages.isEmpty()) return 0
         val timestampText = formatDate(System.currentTimeMillis())
-
         val pdfDocument = PdfDocument()
         try {
-            renderedPages.forEachIndexed { index, pageBmp ->
+            val count = forEachRenderedPage(sourcePdf, maxWidth = A4_WIDTH) { index, _, pageBmp ->
                 val pageInfo = PdfDocument.PageInfo.Builder(pageBmp.width, pageBmp.height, index + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
@@ -354,11 +370,12 @@ object PdfTools {
                 drawTimestampOverlay(canvas, pageBmp.width.toFloat(), pageBmp.height.toFloat(), timestampText)
                 pdfDocument.finishPage(page)
             }
-            FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
-            return renderedPages.size
+            if (count > 0) {
+                FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
+            }
+            return count
         } finally {
             pdfDocument.close()
-            renderedPages.forEach { it.recycle() }
         }
     }
 
@@ -390,12 +407,9 @@ object PdfTools {
         targetPageIndex: Int,
         outputPdf: File
     ): Int {
-        val renderedPages = renderPdfPages(sourcePdf, maxWidth = A4_WIDTH)
-        if (renderedPages.isEmpty()) return 0
-
         val pdfDocument = PdfDocument()
         try {
-            renderedPages.forEachIndexed { index, pageBmp ->
+            val count = forEachRenderedPage(sourcePdf, maxWidth = A4_WIDTH) { index, _, pageBmp ->
                 val pageInfo = PdfDocument.PageInfo.Builder(pageBmp.width, pageBmp.height, index + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
@@ -421,11 +435,12 @@ object PdfTools {
 
                 pdfDocument.finishPage(page)
             }
-            FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
-            return renderedPages.size
+            if (count > 0) {
+                FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
+            }
+            return count
         } finally {
             pdfDocument.close()
-            renderedPages.forEach { it.recycle() }
         }
     }
 
@@ -437,9 +452,6 @@ object PdfTools {
         watermarkText: String,
         outputPdf: File
     ): Int {
-        val renderedPages = renderPdfPages(sourcePdf, maxWidth = A4_WIDTH)
-        if (renderedPages.isEmpty()) return 0
-
         val pdfDocument = PdfDocument()
         try {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -449,7 +461,7 @@ object PdfTools {
                 textAlign = Paint.Align.CENTER
             }
 
-            renderedPages.forEachIndexed { index, pageBmp ->
+            val count = forEachRenderedPage(sourcePdf, maxWidth = A4_WIDTH) { index, _, pageBmp ->
                 val pageInfo = PdfDocument.PageInfo.Builder(pageBmp.width, pageBmp.height, index + 1).create()
                 val page = pdfDocument.startPage(pageInfo)
                 val canvas = page.canvas
@@ -472,37 +484,47 @@ object PdfTools {
                 canvas.restore()
                 pdfDocument.finishPage(page)
             }
-            FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
-            return renderedPages.size
+            if (count > 0) {
+                FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
+            }
+            return count
         } finally {
             pdfDocument.close()
-            renderedPages.forEach { it.recycle() }
         }
     }
 
     /**
-     * Reorders, deletes, or extracts specific page indices (0-based) into a new PDF.
+     * Reorders, deletes, or extracts specific page indices (0-based) into a new PDF,
+     * rendering and recycling one page at a time.
      */
     fun rebuildPdfWithPageOrder(
         sourcePdf: File,
         pageIndices: List<Int>,
         outputPdf: File
     ): Int {
-        if (pageIndices.isEmpty()) return 0
-        val allPages = renderPdfPages(sourcePdf, maxWidth = A4_WIDTH)
-        if (allPages.isEmpty()) return 0
-
+        if (pageIndices.isEmpty() || !sourcePdf.exists()) return 0
         val pdfDocument = PdfDocument()
         var written = 0
         try {
-            pageIndices.forEach { idx ->
-                val bmp = allPages.getOrNull(idx) ?: return@forEach
-                written++
-                val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, written).create()
-                val page = pdfDocument.startPage(pageInfo)
-                page.canvas.drawColor(Color.WHITE)
-                page.canvas.drawBitmap(bmp, 0f, 0f, null)
-                pdfDocument.finishPage(page)
+            ParcelFileDescriptor.open(sourcePdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    val total = renderer.pageCount
+                    pageIndices.forEach { idx ->
+                        if (idx in 0 until total) {
+                            val bmp = renderSinglePage(renderer, idx, A4_WIDTH)
+                            try {
+                                written++
+                                val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, written).create()
+                                val page = pdfDocument.startPage(pageInfo)
+                                page.canvas.drawColor(Color.WHITE)
+                                page.canvas.drawBitmap(bmp, 0f, 0f, null)
+                                pdfDocument.finishPage(page)
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                }
             }
             if (written > 0) {
                 FileOutputStream(outputPdf).use { pdfDocument.writeTo(it) }
@@ -510,7 +532,6 @@ object PdfTools {
             return written
         } finally {
             pdfDocument.close()
-            allPages.forEach { it.recycle() }
         }
     }
 
@@ -520,15 +541,13 @@ object PdfTools {
         try {
             for (file in sourceFiles) {
                 if (!file.exists()) continue
-                val pages = renderPdfPages(file, maxWidth = A4_WIDTH)
-                for (bmp in pages) {
+                forEachRenderedPage(file, maxWidth = A4_WIDTH) { _, _, bmp ->
                     totalPages++
                     val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, totalPages).create()
                     val page = pdfDocument.startPage(pageInfo)
                     page.canvas.drawColor(Color.WHITE)
                     page.canvas.drawBitmap(bmp, 0f, 0f, null)
                     pdfDocument.finishPage(page)
-                    bmp.recycle()
                 }
             }
             if (totalPages > 0) {
@@ -541,59 +560,73 @@ object PdfTools {
     }
 
     /**
-     * Saves every page of a PDF to the phone's Gallery (Pictures/BestScan) and returns count saved.
+     * Saves every page of a PDF to the phone's Gallery (Pictures/BestScan) one page at a time.
      */
     fun exportPdfToGalleryImages(context: Context, pdfFile: File, baseName: String): Int {
-        val pages = renderPdfPages(pdfFile, maxWidth = 1400)
-        if (pages.isEmpty()) return 0
         val cleanName = baseName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
         var saved = 0
-
-        try {
-            pages.forEachIndexed { idx, bmp ->
-                val fileName = "${cleanName}_p${idx + 1}_${System.currentTimeMillis()}.jpg"
-                if (saveBitmapToGallery(context, bmp, fileName)) saved++
-            }
-            return saved
-        } finally {
-            pages.forEach { it.recycle() }
+        forEachRenderedPage(pdfFile, maxWidth = 1400) { idx, _, bmp ->
+            val fileName = "${cleanName}_p${idx + 1}_${System.currentTimeMillis()}.jpg"
+            if (saveBitmapToGallery(context, bmp, fileName)) saved++
         }
+        return saved
     }
 
     /**
-     * Stitches all pages vertically into ONE single Long Image (JPEG), saves it to Gallery & cache.
+     * Stitches pages vertically into a Long Image (JPEG) using two-pass streaming so only
+     * one source page bitmap is in memory at a time.
      */
     fun exportPdfToLongImage(context: Context, pdfFile: File, baseName: String, saveToGallery: Boolean = true): File? {
-        val pages = renderPdfPages(pdfFile, maxWidth = 1080)
-        if (pages.isEmpty()) return null
-
-        val width = pages.maxOf { it.width }
+        if (!pdfFile.exists()) return null
+        val targetWidth = 1080
         val dividerHeight = 16
-        val totalHeight = pages.sumOf { it.height } + dividerHeight * (pages.size - 1).coerceAtLeast(0)
+
+        // Pass 1: measure dimensions without allocating bitmaps
+        val pageSizes = mutableListOf<Pair<Int, Int>>()
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+            PdfRenderer(fd).use { renderer ->
+                for (i in 0 until renderer.pageCount) {
+                    renderer.openPage(i).use { page ->
+                        val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+                        val w = (page.width * scale).toInt().coerceAtLeast(1)
+                        val h = (page.height * scale).toInt().coerceAtLeast(1)
+                        pageSizes.add(w to h)
+                    }
+                }
+            }
+        }
+        if (pageSizes.isEmpty()) return null
+
+        val width = pageSizes.maxOf { it.first }
+        val totalHeight = pageSizes.sumOf { it.second } + dividerHeight * (pageSizes.size - 1).coerceAtLeast(0)
         val safeHeight = totalHeight.coerceAtMost(14000)
 
         val longBitmap = Bitmap.createBitmap(width, safeHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(longBitmap)
-        canvas.drawColor(Color.parseColor("#E2E8F0"))
+        try {
+            val canvas = Canvas(longBitmap)
+            canvas.drawColor(Color.parseColor("#E2E8F0"))
 
-        var currentY = 0
-        for (bmp in pages) {
-            if (currentY >= safeHeight) break
-            canvas.drawBitmap(bmp, ((width - bmp.width) / 2f), currentY.toFloat(), null)
-            currentY += bmp.height + dividerHeight
-            bmp.recycle()
-        }
+            // Pass 2: render one page at a time, draw onto output canvas, and recycle immediately
+            var currentY = 0
+            forEachRenderedPage(pdfFile, maxWidth = targetWidth) { _, _, bmp ->
+                if (currentY < safeHeight) {
+                    canvas.drawBitmap(bmp, ((width - bmp.width) / 2f), currentY.toFloat(), null)
+                    currentY += bmp.height + dividerHeight
+                }
+            }
 
-        val cleanName = baseName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
-        val cacheFile = File(context.cacheDir, "${cleanName}_long.jpg")
-        FileOutputStream(cacheFile).use { out ->
-            longBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            val cleanName = baseName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(40)
+            val cacheFile = File(context.cacheDir, "${cleanName}_long.jpg")
+            FileOutputStream(cacheFile).use { out ->
+                longBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            if (saveToGallery) {
+                saveBitmapToGallery(context, longBitmap, "${cleanName}_Long_${System.currentTimeMillis()}.jpg")
+            }
+            return cacheFile
+        } finally {
+            longBitmap.recycle()
         }
-        if (saveToGallery) {
-            saveBitmapToGallery(context, longBitmap, "${cleanName}_Long_${System.currentTimeMillis()}.jpg")
-        }
-        longBitmap.recycle()
-        return cacheFile
     }
 
     private fun saveBitmapToGallery(context: Context, bitmap: Bitmap, fileName: String): Boolean {
@@ -746,20 +779,16 @@ object PdfTools {
      * Renders PDF pages to temporary JPEGs and shares them via Messenger, WhatsApp, Bluetooth, etc.
      */
     fun sharePdfAsImages(context: Context, pdfFile: File, documentName: String) {
-        val pages = renderPdfPages(pdfFile, maxWidth = 1200)
-        if (pages.isEmpty()) return
         val cleanName = documentName.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").take(30)
         val uris = ArrayList<Uri>()
 
-        try {
-            pages.forEachIndexed { idx, bmp ->
-                val imgFile = File(context.cacheDir, "${cleanName}_share_${idx + 1}.jpg")
-                FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-                uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile))
-            }
-        } finally {
-            pages.forEach { it.recycle() }
+        forEachRenderedPage(pdfFile, maxWidth = 1200) { idx, _, bmp ->
+            val imgFile = File(context.cacheDir, "${cleanName}_share_${idx + 1}.jpg")
+            FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imgFile))
         }
+
+        if (uris.isEmpty()) return
 
         if (uris.size == 1) {
             val intent = Intent(Intent.ACTION_SEND).apply {

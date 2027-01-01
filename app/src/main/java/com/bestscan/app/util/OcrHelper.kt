@@ -1,5 +1,10 @@
 package com.bestscan.app.util
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -9,33 +14,49 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * استخراج النصوص من صفحات الـ PDF محلياً على الهاتف (On-Device OCR) مجاناً وبدون إنترنت
- * باستخدام Google ML Kit Text Recognition.
+ * On-device OCR via Google ML Kit Text Recognition.
+ * Streams and recycles ONE rendered PDF page at a time to prevent OutOfMemoryError on large documents.
  */
 object OcrHelper {
 
     suspend fun extractTextFromPdf(pdfFile: File): String = withContext(Dispatchers.IO) {
-        val pages = PdfTools.renderPdfPages(pdfFile, maxWidth = 1400)
-        if (pages.isEmpty()) return@withContext ""
+        if (!pdfFile.exists()) return@withContext ""
 
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         val resultBuilder = StringBuilder()
 
         try {
-            pages.forEachIndexed { index, bitmap ->
-                val image = InputImage.fromBitmap(bitmap, 0)
-                val visionText = recognizer.process(image).await()
-                val pageText = visionText.text.trim()
-                if (pageText.isNotEmpty()) {
-                    if (pages.size > 1) {
-                        resultBuilder.append("--- صفحة ${index + 1} ---\n")
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    val totalPages = renderer.pageCount
+                    for (index in 0 until totalPages) {
+                        var bitmap: Bitmap? = null
+                        try {
+                            bitmap = renderer.openPage(index).use { page ->
+                                val scale = 1400f / page.width.coerceAtLeast(1)
+                                val width = (page.width * scale).toInt().coerceAtLeast(1)
+                                val height = (page.height * scale).toInt().coerceAtLeast(1)
+                                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                                    Canvas(bmp).drawColor(Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                }
+                            }
+                            val visionText = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+                            val pageText = visionText.text.trim()
+                            if (pageText.isNotEmpty()) {
+                                if (totalPages > 1) {
+                                    resultBuilder.append("--- ${index + 1} ---\n")
+                                }
+                                resultBuilder.append(pageText).append("\n\n")
+                            }
+                        } finally {
+                            bitmap?.recycle()
+                        }
                     }
-                    resultBuilder.append(pageText).append("\n\n")
                 }
             }
         } finally {
             recognizer.close()
-            pages.forEach { it.recycle() }
         }
 
         resultBuilder.toString().trim()
