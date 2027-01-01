@@ -7,8 +7,8 @@ import com.bestscan.app.model.ScannedDocument
  */
 data class PendingLockChallenge(
     val remainingLockedDocs: List<ScannedDocument>,
-    val onAllUnlocked: () -> Unit,
-    val onDismissed: () -> Unit = {}
+    val onDismissed: () -> Unit = {},
+    val onAllUnlocked: () -> Unit
 ) {
     val currentDoc: ScannedDocument
         get() = remainingLockedDocs.first()

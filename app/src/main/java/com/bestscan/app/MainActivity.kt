@@ -192,7 +192,11 @@ private fun BestScanAppHost(
         if (locked.isEmpty()) {
             onAuthorized()
         } else {
-            pendingLockChallenge = PendingLockChallenge(locked, onAuthorized, onDismissed)
+            pendingLockChallenge = PendingLockChallenge(
+                remainingLockedDocs = locked,
+                onDismissed = onDismissed,
+                onAllUnlocked = onAuthorized
+            )
         }
     }
 
