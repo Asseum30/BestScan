@@ -44,5 +44,10 @@ Release builds use a PKCS12 keystore configured strictly via environment variabl
 
 ---
 
+## License
+BestScan is licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) for details.
+
+---
+
 ## العربية — نبذة سريعة
-**BestScan** تطبيق أندرويد مجاني ومفتوح المصدر لمسح المستندات وتحويلها إلى PDF وWord (بدعم RTL للعربية) وExcel وصور، مع **OCR عربي أوفلاين (Tesseract)**، وتعديل PDF بدون فقدان النصوص (`PdfBox-Android`)، وتشفير المستندات المقفولة عبر **Android Keystore (AES-256-GCM)** ورمز PIN مشفّر بـ `PBKDF2`. لا يرسل التطبيق مستنداتك لأي خادم خارجي، ويتطلب فقط خدمات Google Play لتشغيل الماسح الضوئي وماسح QR.
+**BestScan** تطبيق أندرويد مجاني ومفتوح المصدر (برخصة Apache 2.0) لمسح المستندات وتحويلها إلى PDF وWord (بدعم RTL للعربية) وExcel وصور، مع **OCR عربي أوفلاين (Tesseract)**، وتعديل PDF بدون فقدان النصوص (`PdfBox-Android`)، وتشفير المستندات المقفولة عبر **Android Keystore (AES-256-GCM)** ورمز PIN مشفّر بـ `PBKDF2`. لا يرسل التطبيق مستنداتك لأي خادم خارجي، ويتطلب فقط خدمات Google Play لتشغيل الماسح الضوئي وماسح QR.
