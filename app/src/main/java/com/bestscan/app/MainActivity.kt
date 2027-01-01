@@ -79,8 +79,10 @@ import com.bestscan.app.ui.screens.ToolAction
 import com.bestscan.app.ui.screens.ToolsTab
 import com.bestscan.app.ui.screens.WatermarkDialog
 import com.bestscan.app.ui.theme.BestScanTheme
+import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.OcrHelper
 import com.bestscan.app.util.PdfTools
+import com.bestscan.app.util.PendingLockChallenge
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions.RESULT_FORMAT_JPEG
@@ -165,7 +167,7 @@ private fun BestScanApp(
 
     // Global sheets & dialogs
     var shareSheetDoc by remember { mutableStateOf<ScannedDocument?>(null) }
-    var lockedDocPrompt by remember { mutableStateOf<ScannedDocument?>(null) }
+    var pendingLockChallenge by remember { mutableStateOf<PendingLockChallenge?>(null) }
     var pendingToolForPicker by remember { mutableStateOf<ToolAction?>(null) }
     var docForWatermark by remember { mutableStateOf<ScannedDocument?>(null) }
     var docForSignature by remember { mutableStateOf<ScannedDocument?>(null) }
@@ -179,8 +181,22 @@ private fun BestScanApp(
         folders = repository.loadFolders()
     }
 
-    fun openDocumentRespectingLock(doc: ScannedDocument) {
-        if (doc.isLocked) lockedDocPrompt = doc else activeDocument = doc
+    /**
+     * Centralized PIN enforcement gate: EVERY action on one or more documents
+     * (open, share, print, OCR, convert, save, edit, sign, watermark, rename,
+     * move, delete, merge) must pass through this gate.
+     */
+    fun requireAllUnlocked(targetDocs: List<ScannedDocument>, onAuthorized: () -> Unit) {
+        val locked = LockPolicy.lockedDocumentsIn(targetDocs)
+        if (locked.isEmpty()) {
+            onAuthorized()
+        } else {
+            pendingLockChallenge = PendingLockChallenge(locked, onAuthorized)
+        }
+    }
+
+    fun requireUnlocked(doc: ScannedDocument, onAuthorized: (ScannedDocument) -> Unit) {
+        requireAllUnlocked(listOf(doc)) { onAuthorized(doc) }
     }
 
     fun getFileDisplayName(uri: Uri): String? {
@@ -379,23 +395,29 @@ private fun BestScanApp(
     }
 
     fun executeToolOnDocument(action: ToolAction, doc: ScannedDocument) {
-        when (action) {
-            ToolAction.EXTRACT_TEXT -> scope.launch {
-                isBusy = true
-                val text = OcrHelper.extractTextFromPdf(File(doc.pdfPath))
-                isBusy = false
-                quickOcrResult = text.ifBlank { s.ocrEmpty }
+        if (action == ToolAction.LOCK_DOC) {
+            // PinDialog itself requires verifying the current PIN before unlocking or changing PIN.
+            docForPinSetup = doc
+            return
+        }
+        requireUnlocked(doc) { authorized ->
+            when (action) {
+                ToolAction.EXTRACT_TEXT -> scope.launch {
+                    isBusy = true
+                    val text = OcrHelper.extractTextFromPdf(File(authorized.pdfPath))
+                    isBusy = false
+                    quickOcrResult = text.ifBlank { s.ocrEmpty }
+                }
+                ToolAction.TO_WORD -> exportWordAndShare(authorized)
+                ToolAction.TO_EXCEL -> exportExcelAndShare(authorized)
+                ToolAction.PDF_TO_IMAGES -> saveDocToGallery(authorized)
+                ToolAction.PDF_TO_LONG_IMAGE -> exportLongImageAndShare(authorized)
+                ToolAction.SIGN -> docForSignature = authorized
+                ToolAction.ADD_WATERMARK -> docForWatermark = authorized
+                ToolAction.EXTRACT_PAGES, ToolAction.REORDER_PAGES -> docForPageEditor = authorized
+                ToolAction.PRINT -> PdfTools.printPdf(activity, File(authorized.pdfPath), authorized.name)
+                else -> activeDocument = authorized
             }
-            ToolAction.TO_WORD -> exportWordAndShare(doc)
-            ToolAction.TO_EXCEL -> exportExcelAndShare(doc)
-            ToolAction.PDF_TO_IMAGES -> saveDocToGallery(doc)
-            ToolAction.PDF_TO_LONG_IMAGE -> exportLongImageAndShare(doc)
-            ToolAction.SIGN -> docForSignature = doc
-            ToolAction.ADD_WATERMARK -> docForWatermark = doc
-            ToolAction.EXTRACT_PAGES, ToolAction.REORDER_PAGES -> docForPageEditor = doc
-            ToolAction.LOCK_DOC -> docForPinSetup = doc
-            ToolAction.PRINT -> PdfTools.printPdf(activity, File(doc.pdfPath), doc.name)
-            else -> openDocumentRespectingLock(doc)
         }
     }
 
@@ -574,9 +596,9 @@ private fun BestScanApp(
                             onScanIdCard = { handleToolAction(ToolAction.ID_CARDS) },
                             onQuickOcr = { handleToolAction(ToolAction.EXTRACT_TEXT) },
                             onScanQr = { handleToolAction(ToolAction.SCAN_QR) },
-                            onOpenDocument = { openDocumentRespectingLock(it) },
-                            onShareDocument = { shareSheetDoc = it },
-                            onExportWord = { exportWordAndShare(it) }
+                            onOpenDocument = { doc -> requireUnlocked(doc) { activeDocument = it } },
+                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDoc = it } },
+                            onExportWord = { doc -> requireUnlocked(doc) { exportWordAndShare(it) } }
                         )
 
                         1 -> FilesTab(
@@ -587,26 +609,36 @@ private fun BestScanApp(
                             onCreateFolder = { name ->
                                 scope.launch { folders = repository.createFolder(name) }
                             },
-                            onOpenDocument = { openDocumentRespectingLock(it) },
-                            onShareDocument = { shareSheetDoc = it },
+                            onOpenDocument = { doc -> requireUnlocked(doc) { activeDocument = it } },
+                            onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDoc = it } },
                             onRenameDocument = { doc, newName ->
-                                scope.launch { documents = repository.renameDocument(doc.id, newName) }
+                                requireUnlocked(doc) { authorized ->
+                                    scope.launch { documents = repository.renameDocument(authorized.id, newName) }
+                                }
                             },
                             onDeleteDocuments = { ids ->
-                                scope.launch { documents = repository.deleteDocuments(ids) }
+                                val targets = documents.filter { ids.contains(it.id) }
+                                requireAllUnlocked(targets) {
+                                    scope.launch { documents = repository.deleteDocuments(ids) }
+                                }
                             },
                             onMoveToFolder = { ids, folderId ->
-                                scope.launch { documents = repository.moveDocumentsToFolder(ids, folderId) }
+                                val targets = documents.filter { ids.contains(it.id) }
+                                requireAllUnlocked(targets) {
+                                    scope.launch { documents = repository.moveDocumentsToFolder(ids, folderId) }
+                                }
                             },
                             onMergeDocuments = { docsToMerge, name ->
-                                scope.launch {
-                                    isBusy = true
-                                    val merged = repository.mergeDocuments(docsToMerge, name)
-                                    documents = repository.loadDocuments()
-                                    isBusy = false
-                                    if (merged != null) {
-                                        activeDocument = merged
-                                        snackbarHostState.showSnackbar(s.savedSuccess)
+                                requireAllUnlocked(docsToMerge) {
+                                    scope.launch {
+                                        isBusy = true
+                                        val merged = repository.mergeDocuments(docsToMerge, name)
+                                        documents = repository.loadDocuments()
+                                        isBusy = false
+                                        if (merged != null) {
+                                            activeDocument = merged
+                                            snackbarHostState.showSnackbar(s.savedSuccess)
+                                        }
                                     }
                                 }
                             }
@@ -648,17 +680,21 @@ private fun BestScanApp(
         )
     }
 
-    // PIN verification when opening a locked document
-    lockedDocPrompt?.let { lockedDoc ->
+    // Centralized PIN verification for ANY gated action (single or multi-select batch)
+    pendingLockChallenge?.let { challenge ->
+        val docToVerify = challenge.currentDoc
         PinDialog(
-            docId = lockedDoc.id,
+            docId = docToVerify.id,
             isSettingNewPin = false,
-            storedPinHash = lockedDoc.pinHash,
-            documentName = lockedDoc.name,
-            onDismiss = { lockedDocPrompt = null },
+            storedPinHash = docToVerify.pinHash,
+            documentName = docToVerify.name,
+            onDismiss = { pendingLockChallenge = null },
             onSuccess = {
-                lockedDocPrompt = null
-                activeDocument = lockedDoc
+                val next = challenge.advanceOrFinish()
+                pendingLockChallenge = next
+                if (next == null) {
+                    challenge.onAllUnlocked()
+                }
             }
         )
     }
