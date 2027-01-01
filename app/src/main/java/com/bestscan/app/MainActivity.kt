@@ -2,15 +2,13 @@ package com.bestscan.app
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,8 +45,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,6 +84,7 @@ import com.bestscan.app.ui.screens.ToolAction
 import com.bestscan.app.ui.screens.ToolsTab
 import com.bestscan.app.ui.screens.WatermarkDialog
 import com.bestscan.app.ui.theme.BestScanTheme
+import com.bestscan.app.util.ClipboardHelper
 import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.PendingLockChallenge
@@ -133,32 +134,35 @@ private fun BestScanAppHost(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Dialog states saved across rotation where serializable
+    // Non-sensitive dialog IDs saved across rotation; locked targets always re-check session authorization.
+    // Sensitive OCR text is kept strictly in memory in BestScanViewModel (never rememberSaveable).
     var shareSheetDocId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingToolName by rememberSaveable { mutableStateOf<String?>(null) }
     var docForWatermarkId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForSignatureId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForPageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForPinSetupId by rememberSaveable { mutableStateOf<String?>(null) }
-    var quickOcrResult by rememberSaveable { mutableStateOf<String?>(null) }
-    var quickOcrSourceDocId by rememberSaveable { mutableStateOf<String?>(null) }
     var qrResultValue by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingLockChallenge by remember { mutableStateOf<PendingLockChallenge?>(null) }
     var isInForeground by remember {
         mutableStateOf(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
     }
 
-    // Clear in-memory session unlock grants whenever the app goes to background (not on rotation).
+    // Clear in-memory session unlock grants and bump session epoch whenever app enters background (not on rotation).
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> isInForeground = true
+                Lifecycle.Event.ON_START -> {
+                    isInForeground = true
+                    vm.onAppForeground()
+                }
                 Lifecycle.Event.ON_STOP -> {
                     isInForeground = false
                     if (!activity.isChangingConfigurations) {
                         pendingLockChallenge = null
-                        vm.clearSessionUnlocks()
+                        docForPinSetupId = null
                     }
+                    vm.onAppBackground(isChangingConfigurations = activity.isChangingConfigurations)
                 }
                 else -> Unit
             }
@@ -172,7 +176,18 @@ private fun BestScanAppHost(
             OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF -> s.errorCorruptPdf
             OperationErrorKind.NO_APP_TO_HANDLE -> s.errorNoApp
             OperationErrorKind.METADATA_CORRUPTED -> s.errorMetadataCorrupted
+            OperationErrorKind.LOW_STORAGE -> s.errorLowStorage
+            OperationErrorKind.CRYPTO_UNAVAILABLE -> s.errorCryptoUnavailable
             OperationErrorKind.GENERIC -> s.errorGeneric
+        }
+        scope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
+    fun showBatchSaveFeedback(succeeded: Int, failed: Int, allSucceededMessage: String) {
+        val msg = if (failed > 0) {
+            String.format(Locale.getDefault(), s.partialPagesNotice, succeeded, failed)
+        } else {
+            allSucceededMessage
         }
         scope.launch { snackbarHostState.showSnackbar(msg) }
     }
@@ -180,6 +195,28 @@ private fun BestScanAppHost(
     LaunchedEffect(state.metadataCorrupted) {
         if (state.metadataCorrupted) {
             snackbarHostState.showSnackbar(s.errorMetadataCorrupted)
+        }
+    }
+
+    // Surface legacy encryption migration failure with a localized Retry action
+    LaunchedEffect(state.failedEncryptionMigrationCount) {
+        if (state.failedEncryptionMigrationCount > 0) {
+            val res = snackbarHostState.showSnackbar(
+                message = String.format(
+                    Locale.getDefault(),
+                    s.errorMigrationFailed,
+                    state.failedEncryptionMigrationCount
+                ),
+                actionLabel = s.retry,
+                duration = SnackbarDuration.Long
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                vm.retryEncryptionMigration { allMigrated ->
+                    if (allMigrated) {
+                        scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
+                    }
+                }
+            }
         }
     }
 
@@ -214,26 +251,40 @@ private fun BestScanAppHost(
         }
     }.getOrNull()
 
+    // Share as Long Image: strictly private temporary cache ONLY (saveToGallery = false, zero storage permission!)
+    fun shareLongImage(doc: ScannedDocument) {
+        vm.createLongImagesForShare(
+            doc = doc,
+            onReady = { files ->
+                if (files.size > 1) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            String.format(Locale.getDefault(), s.longImageSplitNotice, files.size)
+                        )
+                    }
+                }
+                if (!PdfTools.shareMultipleFiles(activity, files, "image/jpeg", doc.name)) {
+                    files.forEach { runCatching { it.delete() } }
+                    showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                }
+            },
+            onError = ::showError
+        )
+    }
+
     fun executeStorageExport(action: PendingStorageAction, doc: ScannedDocument) {
         when (action) {
             PendingStorageAction.GALLERY_IMAGES -> vm.exportGallery(
                 doc = doc,
-                onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.gallerySavedSuccess) } },
+                onSuccess = { outcome ->
+                    showBatchSaveFeedback(outcome.succeededCount, outcome.failedCount, s.gallerySavedSuccess)
+                },
                 onError = ::showError
             )
-            PendingStorageAction.LONG_IMAGE -> vm.exportLongImages(
+            PendingStorageAction.LONG_IMAGE_GALLERY -> vm.saveLongImagesToGallery(
                 doc = doc,
-                onReady = { files ->
-                    if (files.size > 1) {
-                        scope.launch {
-                            snackbarHostState.showSnackbar(
-                                String.format(Locale.getDefault(), s.longImageSplitNotice, files.size)
-                            )
-                        }
-                    }
-                    if (!PdfTools.shareMultipleFiles(activity, files, "image/jpeg", doc.name)) {
-                        showError(OperationErrorKind.NO_APP_TO_HANDLE)
-                    }
+                onSuccess = { outcome ->
+                    showBatchSaveFeedback(outcome.succeededCount, outcome.failedCount, s.gallerySavedSuccess)
                 },
                 onError = ::showError
             )
@@ -245,7 +296,7 @@ private fun BestScanAppHost(
         }
     }
 
-    // Android 7-9 (API 24-28) runtime storage permission launcher
+    // Android 7-9 (API 24-28) runtime storage permission launcher (ONLY for explicit public Gallery/Downloads saves)
     val storagePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -290,7 +341,9 @@ private fun BestScanAppHost(
                 pdfUri = scanResult.pdf?.uri,
                 pdfPageCount = scanResult.pdf?.pageCount ?: 0,
                 pageImageUris = scanResult.pages?.map { it.imageUri }.orEmpty(),
-                onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+                onSuccess = { _, succeeded, failed ->
+                    showBatchSaveFeedback(succeeded, failed, s.savedSuccess)
+                },
                 onError = ::showError
             )
         }
@@ -302,7 +355,9 @@ private fun BestScanAppHost(
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         vm.handleImportedImages(
             uris = uris,
-            onSuccess = { scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) } },
+            onSuccess = { _, succeeded, failed ->
+                showBatchSaveFeedback(succeeded, failed, s.savedSuccess)
+            },
             onError = ::showError
         )
     }
@@ -360,6 +415,7 @@ private fun BestScanAppHost(
                         "${doc.name}.docx"
                     )
                 ) {
+                    runCatching { docx.delete() }
                     showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
             },
@@ -372,6 +428,7 @@ private fun BestScanAppHost(
             doc = doc,
             onReady = { csv ->
                 if (!PdfTools.shareFile(activity, csv, "text/csv", "${doc.name}.csv")) {
+                    runCatching { csv.delete() }
                     showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
             },
@@ -388,22 +445,20 @@ private fun BestScanAppHost(
             when (action) {
                 ToolAction.EXTRACT_TEXT -> vm.extractOcr(
                     doc = authorized,
-                    onSuccess = { text ->
-                        quickOcrSourceDocId = authorized.id
-                        quickOcrResult = text.ifBlank { s.ocrEmpty }
-                    },
+                    emptyFallback = s.ocrEmpty,
                     onError = ::showError
                 )
                 ToolAction.TO_WORD -> exportWordAndShare(authorized)
                 ToolAction.TO_EXCEL -> exportExcelAndShare(authorized)
                 ToolAction.PDF_TO_IMAGES -> requestStorageExport(PendingStorageAction.GALLERY_IMAGES, authorized)
-                ToolAction.PDF_TO_LONG_IMAGE -> requestStorageExport(PendingStorageAction.LONG_IMAGE, authorized)
+                ToolAction.PDF_TO_LONG_IMAGE -> shareLongImage(authorized)
                 ToolAction.SIGN -> docForSignatureId = authorized.id
                 ToolAction.ADD_WATERMARK -> docForWatermarkId = authorized.id
                 ToolAction.EXTRACT_PAGES, ToolAction.REORDER_PAGES -> docForPageEditorId = authorized.id
                 ToolAction.PRINT -> {
-                    if (!PdfTools.printPdf(activity, File(authorized.pdfPath), authorized.name)) {
-                        showError(OperationErrorKind.NO_APP_TO_HANDLE)
+                    scope.launch {
+                        val ok = PdfTools.printPdfAsync(activity, File(authorized.pdfPath), authorized.name)
+                        if (!ok) showError(OperationErrorKind.NO_APP_TO_HANDLE)
                     }
                 }
                 else -> vm.openActiveDocument(authorized, markSessionUnlocked = true)
@@ -447,7 +502,7 @@ private fun BestScanAppHost(
     val watermarkDoc = vm.findDocumentById(docForWatermarkId)
     val signatureDoc = vm.findDocumentById(docForSignatureId)
     val pageEditorDoc = vm.findDocumentById(docForPageEditorId)
-    val ocrSourceDoc = vm.findDocumentById(quickOcrSourceDocId)
+    val ocrSourceDoc = vm.findDocumentById(state.quickOcrSourceDocId)
 
     val unauthorizedRestoredDocs = remember(
         activeDoc,
@@ -469,26 +524,46 @@ private fun BestScanAppHost(
             val idsToClearOnCancel = unauthorizedRestoredDocs.map { it.id }.toSet()
             pendingLockChallenge = PendingLockChallenge(
                 remainingLockedDocs = unauthorizedRestoredDocs,
-                onAllUnlocked = { /* Each verified doc is added to sessionUnlockedDocIds in PinDialog.onSuccess */ },
                 onDismissed = {
                     if (state.activeDocumentId in idsToClearOnCancel) vm.openActiveDocument(null)
                     if (shareSheetDocId in idsToClearOnCancel) shareSheetDocId = null
                     if (docForWatermarkId in idsToClearOnCancel) docForWatermarkId = null
                     if (docForSignatureId in idsToClearOnCancel) docForSignatureId = null
                     if (docForPageEditorId in idsToClearOnCancel) docForPageEditorId = null
-                    if (quickOcrSourceDocId in idsToClearOnCancel) {
-                        quickOcrResult = null
-                        quickOcrSourceDocId = null
-                    }
-                }
+                    if (state.quickOcrSourceDocId in idsToClearOnCancel) vm.clearQuickOcr()
+                },
+                onAllUnlocked = { /* Each verified doc is added to sessionUnlockedDocIds in PinDialog.onSuccess */ }
             )
         }
     }
 
     val authorizedActiveDoc = activeDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }
+
+    // Protect locked-document screens, PIN entry, and Recent Apps previews with FLAG_SECURE
+    val protectScreenContent = (authorizedActiveDoc?.isLocked == true) ||
+        (shareDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(shareDoc, state.sessionUnlockedDocIds)) ||
+        (watermarkDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(watermarkDoc, state.sessionUnlockedDocIds)) ||
+        (signatureDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(signatureDoc, state.sessionUnlockedDocIds)) ||
+        (pageEditorDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(pageEditorDoc, state.sessionUnlockedDocIds)) ||
+        (ocrSourceDoc?.isLocked == true && state.quickOcrResult != null) ||
+        pendingLockChallenge != null ||
+        docForPinSetupId != null
+
+    DisposableEffect(activity, protectScreenContent) {
+        if (protectScreenContent) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     if (authorizedActiveDoc != null) {
         PdfViewerScreen(
             document = authorizedActiveDoc,
+            sessionEpoch = state.sessionEpoch,
             onBack = {
                 vm.openActiveDocument(null)
                 vm.revokeSessionUnlock(authorizedActiveDoc.id)
@@ -542,7 +617,8 @@ private fun BestScanAppHost(
             onExportWord = ::exportWordAndShare,
             onExportExcel = ::exportExcelAndShare,
             onSaveToGallery = { requestStorageExport(PendingStorageAction.GALLERY_IMAGES, it) },
-            onExportLongImage = { requestStorageExport(PendingStorageAction.LONG_IMAGE, it) },
+            onSaveLongImageToGallery = { requestStorageExport(PendingStorageAction.LONG_IMAGE_GALLERY, it) },
+            onShareLongImage = ::shareLongImage,
             onSaveToDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, it) },
             onDeleteDocument = { vm.deleteDocuments(setOf(it.id)) }
         )
@@ -687,7 +763,8 @@ private fun BestScanAppHost(
                     if (!ok) showError(OperationErrorKind.NO_APP_TO_HANDLE)
                 }
             },
-            onShareLongImage = { requestStorageExport(PendingStorageAction.LONG_IMAGE, doc) },
+            onShareLongImage = { shareLongImage(doc) },
+            onSaveLongImageToGallery = { requestStorageExport(PendingStorageAction.LONG_IMAGE_GALLERY, doc) },
             onShareWord = { exportWordAndShare(doc) },
             onShareExcel = { exportExcelAndShare(doc) },
             onSaveDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, doc) }
@@ -701,12 +778,13 @@ private fun BestScanAppHost(
             isSettingNewPin = false,
             storedPinHash = docToVerify.pinHash,
             documentName = docToVerify.name,
+            sessionEpoch = state.sessionEpoch,
             onDismiss = {
                 pendingLockChallenge = null
                 challenge.onDismissed()
             },
             onSuccess = {
-                vm.markUnlockedForSession(docToVerify.id)
+                vm.markUnlockedForSession(docToVerify.id, capturedEpoch = state.sessionEpoch)
                 val next = challenge.advanceOrFinish()
                 pendingLockChallenge = next
                 if (next == null) challenge.onAllUnlocked()
@@ -793,6 +871,7 @@ private fun BestScanAppHost(
             isSettingNewPin = true,
             storedPinHash = doc.pinHash,
             documentName = doc.name,
+            sessionEpoch = state.sessionEpoch,
             onDismiss = { docForPinSetupId = null },
             onSuccess = { newPin ->
                 docForPinSetupId = null
@@ -808,17 +887,15 @@ private fun BestScanAppHost(
         )
     }
 
-    val canDisplayQuickOcr = quickOcrResult != null && (
-        quickOcrSourceDocId == null ||
+    val ocrText = state.quickOcrResult
+    val canDisplayQuickOcr = ocrText != null && (
+        state.quickOcrSourceDocId == null ||
             (state.libraryLoaded && LockPolicy.isAuthorizedInSession(ocrSourceDoc, state.sessionUnlockedDocIds))
     )
     if (canDisplayQuickOcr) {
-        val text = quickOcrResult!!
+        val text = ocrText!!
         AlertDialog(
-            onDismissRequest = {
-                quickOcrResult = null
-                quickOcrSourceDocId = null
-            },
+            onDismissRequest = { vm.clearQuickOcr() },
             title = { Text(s.ocrTitle) },
             text = {
                 Column(
@@ -832,8 +909,12 @@ private fun BestScanAppHost(
             },
             confirmButton = {
                 Button(onClick = {
-                    val cb = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cb.setPrimaryClip(ClipData.newPlainText("BestScan OCR", text))
+                    ClipboardHelper.copyText(
+                        context = activity,
+                        label = "BestScan OCR",
+                        text = text,
+                        isSensitive = true
+                    )
                     Toast.makeText(activity, s.copiedSuccess, Toast.LENGTH_SHORT).show()
                 }) {
                     Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
@@ -852,10 +933,7 @@ private fun BestScanAppHost(
                             showError(OperationErrorKind.NO_APP_TO_HANDLE)
                         }
                     }) { Text(s.share) }
-                    TextButton(onClick = {
-                        quickOcrResult = null
-                        quickOcrSourceDocId = null
-                    }) { Text(s.close) }
+                    TextButton(onClick = { vm.clearQuickOcr() }) { Text(s.close) }
                 }
             }
         )

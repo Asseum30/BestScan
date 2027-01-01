@@ -19,6 +19,75 @@ data class PendingLockChallenge(
     }
 }
 
+/**
+ * In-memory foreground session authorization tracker bound to monotonically increasing session epochs.
+ *
+ * - Never persisted to SavedStateHandle or disk (automatically empty after process death).
+ * - When the app enters the background (excluding configuration changes like screen rotation),
+ *   all unlocked grants are cleared and [sessionEpoch] increments.
+ * - Any asynchronous operation (sign, watermark, merge, extract, reorder, PIN update, OCR) captures
+ *   [captureForegroundEpoch] before starting and can ONLY grant/preserve authorization on completion
+ *   if the foreground session epoch is still unchanged.
+ */
+class SessionAuthorizationTracker(initiallyForeground: Boolean = true) {
+
+    var sessionEpoch: Long = 1L
+        private set
+
+    var isForeground: Boolean = initiallyForeground
+        private set
+
+    private val unlockedIds = LinkedHashSet<String>()
+
+    val unlockedDocIds: Set<String>
+        get() = unlockedIds.toSet()
+
+    fun onForeground() {
+        isForeground = true
+    }
+
+    /**
+     * Call on `ON_STOP`. When [isChangingConfigurations] is true (e.g., screen rotation),
+     * keeps the active foreground session and unlocked documents intact.
+     */
+    fun onBackground(isChangingConfigurations: Boolean): Boolean {
+        if (isChangingConfigurations) return false
+        isForeground = false
+        sessionEpoch += 1L
+        unlockedIds.clear()
+        return true
+    }
+
+    /**
+     * Captures the active foreground epoch before launching an async operation, or `-1L` if not foreground.
+     */
+    fun captureForegroundEpoch(): Long = if (isForeground) sessionEpoch else -1L
+
+    /**
+     * Returns true iff [capturedEpoch] still matches the current active foreground session.
+     */
+    fun isEpochActive(capturedEpoch: Long): Boolean =
+        isForeground && capturedEpoch > 0L && capturedEpoch == sessionEpoch
+
+    /**
+     * Grants in-memory session access to [docId] only when the foreground session is active
+     * and (if provided) [capturedEpoch] has not expired.
+     */
+    fun grant(docId: String, capturedEpoch: Long = sessionEpoch): Boolean {
+        if (!isEpochActive(capturedEpoch)) return false
+        unlockedIds.add(docId)
+        return true
+    }
+
+    fun revoke(docId: String) {
+        unlockedIds.remove(docId)
+    }
+
+    fun revokeAll(docIds: Collection<String>) {
+        unlockedIds.removeAll(docIds.toSet())
+    }
+}
+
 object LockPolicy {
 
     fun lockedDocumentsIn(docs: List<ScannedDocument>): List<ScannedDocument> =

@@ -81,4 +81,47 @@ class LockPolicyTest {
             LockPolicy.unauthorizedLockedDocs(listOf(lockedViewer, lockedShareSheet), partialSession).map { it.id }
         )
     }
+
+    @Test
+    fun asyncOperationCompletingAfterBackground_cannotRestoreExpiredAuthorization() {
+        val tracker = SessionAuthorizationTracker(initiallyForeground = true)
+        assertTrue(tracker.grant("doc_source"))
+        val opEpoch = tracker.captureForegroundEpoch()
+        assertTrue(tracker.isEpochActive(opEpoch))
+
+        // App enters background while async sign/watermark/merge/edit/pin operation is in flight
+        assertTrue(tracker.onBackground(isChangingConfigurations = false))
+        assertTrue(tracker.unlockedDocIds.isEmpty())
+        assertFalse(tracker.isEpochActive(opEpoch))
+
+        // Async operation completes while backgrounded — MUST NOT grant authorization
+        assertFalse(tracker.grant("doc_derived", capturedEpoch = opEpoch))
+        assertTrue(tracker.unlockedDocIds.isEmpty())
+
+        // User returns to foreground — stale opEpoch STILL cannot restore authorization!
+        tracker.onForeground()
+        assertFalse(tracker.isEpochActive(opEpoch))
+        assertFalse(tracker.grant("doc_derived", capturedEpoch = opEpoch))
+        assertTrue(tracker.unlockedDocIds.isEmpty())
+
+        // New explicit PIN verification in the new foreground epoch succeeds
+        val newEpoch = tracker.captureForegroundEpoch()
+        assertTrue(tracker.grant("doc_derived", capturedEpoch = newEpoch))
+        assertEquals(setOf("doc_derived"), tracker.unlockedDocIds)
+    }
+
+    @Test
+    fun screenRotation_preservesForegroundSessionEpochAndUnlockedDocs() {
+        val tracker = SessionAuthorizationTracker(initiallyForeground = true)
+        assertTrue(tracker.grant("doc_locked"))
+        val epochBeforeRotation = tracker.captureForegroundEpoch()
+
+        // Configuration change (rotation) must NOT clear authorization or bump epoch
+        assertFalse(tracker.onBackground(isChangingConfigurations = true))
+        tracker.onForeground()
+
+        assertEquals(epochBeforeRotation, tracker.sessionEpoch)
+        assertTrue(tracker.isEpochActive(epochBeforeRotation))
+        assertEquals(setOf("doc_locked"), tracker.unlockedDocIds)
+    }
 }

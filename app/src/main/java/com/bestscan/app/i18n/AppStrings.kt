@@ -173,6 +173,12 @@ data class AppStrings(
     val errorNoApp: String,
     val errorCorruptPdf: String,
     val errorMetadataCorrupted: String,
+    val errorLowStorage: String,
+    val errorMigrationFailed: String,
+    val errorCryptoUnavailable: String,
+    val retry: String,
+    val partialPagesNotice: String,
+    val saveLongImageToGallery: String,
     val errorGeneric: String
 )
 
@@ -312,6 +318,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "لا يوجد تطبيق مثبّت لفتح أو مشاركة هذا الملف.",
         errorCorruptPdf = "الملف تالف أو محمي بكلمة مرور ولا يمكن قراءته.",
         errorMetadataCorrupted = "تعذّر قراءة فهرس المستندات؛ تم إيقاف الكتابة لحماية ملفاتك.",
+        errorLowStorage = "مساحة التخزين غير كافية لإتمام العملية",
+        errorMigrationFailed = "فشل تشفير %1\$d مستند قديم مقفول. ملفاتك محفوظة بأمان.",
+        errorCryptoUnavailable = "خدمة التشفير غير متاحة حالياً على الجهاز",
+        retry = "إعادة المحاولة",
+        partialPagesNotice = "تمت معالجة %1\$d صفحة بنجاح وفشل %2\$d صفحة",
+        saveLongImageToGallery = "حفظ كصورة طويلة بالمعرض",
         errorGeneric = "حدث خطأ أثناء العملية، حاول مرة أخرى"
     )
 
@@ -448,6 +460,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "No app installed to handle this file or link.",
         errorCorruptPdf = "This PDF is corrupted or password-protected and cannot be read.",
         errorMetadataCorrupted = "Document index could not be read; writes paused to protect your files.",
+        errorLowStorage = "Not enough storage space to complete this operation",
+        errorMigrationFailed = "Failed to encrypt %1\$d legacy locked document(s). Original files were preserved.",
+        errorCryptoUnavailable = "Device cryptographic provider is unavailable",
+        retry = "Retry",
+        partialPagesNotice = "Processed %1\$d page(s); %2\$d page(s) failed",
+        saveLongImageToGallery = "Save Long Image to Gallery",
         errorGeneric = "Operation failed, please try again"
     )
 
@@ -584,6 +602,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "Aucune application trouvée pour ouvrir ce fichier ou lien.",
         errorCorruptPdf = "Ce PDF est corrompu ou protégé par mot de passe.",
         errorMetadataCorrupted = "Index illisible ; écritures bloquées pour protéger vos fichiers.",
+        errorLowStorage = "Espace de stockage insuffisant pour terminer l'opération",
+        errorMigrationFailed = "Échec du chiffrement de %1\$d document(s) verrouillé(s). Les originaux sont conservés.",
+        errorCryptoUnavailable = "Service cryptographique indisponible sur l'appareil",
+        retry = "Réessayer",
+        partialPagesNotice = "%1\$d page(s) traitée(s) ; %2\$d page(s) en échec",
+        saveLongImageToGallery = "Enregistrer image longue dans la galerie",
         errorGeneric = "Une erreur est survenue"
     )
 
@@ -720,6 +744,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "Keine App zum Öffnen dieser Datei gefunden.",
         errorCorruptPdf = "Diese PDF ist beschädigt oder passwortgeschützt.",
         errorMetadataCorrupted = "Index konnte nicht gelesen werden; Speichern zum Schutz gestoppt.",
+        errorLowStorage = "Nicht genügend Speicherplatz für diesen Vorgang",
+        errorMigrationFailed = "Verschlüsselung von %1\$d gesperrten Dokument(en) fehlgeschlagen. Originale wurden bewahrt.",
+        errorCryptoUnavailable = "Kryptografischer Dienst auf diesem Gerät nicht verfügbar",
+        retry = "Erneut versuchen",
+        partialPagesNotice = "%1\$d Seite(n) verarbeitet; %2\$d Seite(n) fehlgeschlagen",
+        saveLongImageToGallery = "Langes Bild in Galerie speichern",
         errorGeneric = "Vorgang fehlgeschlagen"
     )
 
@@ -856,6 +886,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "No hay ninguna app instalada para abrir este archivo.",
         errorCorruptPdf = "Este PDF está dañado o protegido con contraseña.",
         errorMetadataCorrupted = "No se pudo leer el índice; escrituras pausadas para proteger tus archivos.",
+        errorLowStorage = "No hay suficiente espacio de almacenamiento para completar la operación",
+        errorMigrationFailed = "Error al cifrar %1\$d documento(s) bloqueado(s). Los originales se conservaron.",
+        errorCryptoUnavailable = "El proveedor criptográfico del dispositivo no está disponible",
+        retry = "Reintentar",
+        partialPagesNotice = "%1\$d página(s) procesada(s); %2\$d página(s) fallaron",
+        saveLongImageToGallery = "Guardar imagen larga en la galería",
         errorGeneric = "Ocurrió un error, inténtalo de nuevo"
     )
 
@@ -992,6 +1028,12 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         errorNoApp = "Bu dosyayı veya bağlantıyı açacak uygulama bulunamadı.",
         errorCorruptPdf = "Bu PDF bozuk veya şifre korumalı.",
         errorMetadataCorrupted = "Belge dizini okunamadı; dosyalarınızı korumak için yazma durduruldu.",
+        errorLowStorage = "Bu işlemi tamamlamak için yeterli depolama alanı yok",
+        errorMigrationFailed = "%1\$d kilitli eski belge şifrelenemedi. Orijinal dosyalar korundu.",
+        errorCryptoUnavailable = "Cihaz şifreleme sağlayıcısı kullanılamıyor",
+        retry = "Tekrar Dene",
+        partialPagesNotice = "%1\$d sayfa işlendi; %2\$d sayfa başarısız oldu",
+        saveLongImageToGallery = "Uzun Görüntüyü Galeriye Kaydet",
         errorGeneric = "İşlem başarısız oldu, tekrar deneyin"
     )
 }

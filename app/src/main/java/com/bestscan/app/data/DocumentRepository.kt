@@ -205,12 +205,25 @@ class DocumentRepository(private val context: Context) {
         insertDocument("ID Card ${displayStamp()}", pdfFile, 1, "ID 2×1")
     }
 
-    suspend fun importImagesAsDocument(imageUris: List<Uri>): ScannedDocument? = withContext(Dispatchers.IO) {
+    data class DocumentBatchResult(
+        val document: ScannedDocument,
+        val succeededPages: Int,
+        val failedPages: Int
+    ) {
+        val hasPartialFailure: Boolean get() = failedPages > 0
+    }
+
+    suspend fun importImagesAsDocument(imageUris: List<Uri>): DocumentBatchResult? = withContext(Dispatchers.IO) {
         val stamp = uniqueFileStamp()
         val pdfFile = File(docsDir, "BestScan_IMG_$stamp.pdf")
-        val count = PdfTools.createPdfFromImages(context, imageUris, pdfFile)
-        if (count == 0) return@withContext null
-        insertDocument("Images ${displayStamp()}", pdfFile, count, "IMG→PDF")
+        val outcome = PdfTools.createPdfFromImages(context, imageUris, pdfFile)
+        if (outcome.succeededCount == 0 || !pdfFile.exists()) {
+            runCatching { pdfFile.delete() }
+            return@withContext null
+        }
+        val doc = insertDocument("Images ${displayStamp()}", pdfFile, outcome.totalPages, "IMG→PDF")
+            ?: return@withContext null
+        DocumentBatchResult(doc, outcome.succeededCount, outcome.failedCount)
     }
 
     suspend fun importPdfFile(pdfUri: Uri, displayName: String?): ScannedDocument? = withContext(Dispatchers.IO) {
@@ -220,7 +233,10 @@ class DocumentRepository(private val context: Context) {
             FileOutputStream(pdfFile).use { output -> input.copyTo(output) }
             true
         } ?: false
-        if (!copied || !pdfFile.exists()) return@withContext null
+        if (!copied || !pdfFile.exists()) {
+            runCatching { pdfFile.delete() }
+            return@withContext null
+        }
         val pageCount = PdfTools.getPdfPageCount(pdfFile)
         if (pageCount == 0) {
             pdfFile.delete()
@@ -233,23 +249,27 @@ class DocumentRepository(private val context: Context) {
     suspend fun createCollageDocument(imageUris: List<Uri>): ScannedDocument? = withContext(Dispatchers.IO) {
         val stamp = uniqueFileStamp()
         val pdfFile = File(docsDir, "BestScan_Collage_$stamp.pdf")
-        if (!PdfTools.createCollagePdf(context, imageUris, pdfFile)) return@withContext null
+        if (!PdfTools.createCollagePdf(context, imageUris, pdfFile)) {
+            runCatching { pdfFile.delete() }
+            return@withContext null
+        }
         insertDocument("Collage ${displayStamp()}", pdfFile, 1, "Collage")
     }
 
     suspend fun appendPagesToDocument(
         doc: ScannedDocument,
         newImageUris: List<Uri>
-    ): ScannedDocument? = withContext(Dispatchers.IO) {
+    ): DocumentBatchResult? = withContext(Dispatchers.IO) {
         pinCrypto.withDocumentLock(doc.id) {
             val latestDoc = (store.readDocuments() as? StorageReadResult.Success)
                 ?.data?.find { it.id == doc.id } ?: return@withDocumentLock null
             val stamp = uniqueFileStamp()
             val newPdf = File(docsDir, "BestScan_Updated_$stamp.pdf")
-            val totalPages = withReadablePdf(latestDoc) { readablePdf ->
+            val outcome = withReadablePdf(latestDoc) { readablePdf ->
                 PdfTools.appendImagesToPdf(context, readablePdf, newImageUris, newPdf)
             }
-            if (totalPages == 0 || !newPdf.exists()) {
+            // Never replace the original PDF when zero new pages were appended successfully
+            if (outcome.succeededCount == 0 || outcome.totalPages == 0 || !newPdf.exists()) {
                 runCatching { newPdf.delete() }
                 return@withDocumentLock null
             }
@@ -268,7 +288,7 @@ class DocumentRepository(private val context: Context) {
             val updatedDoc = latestDoc.copy(
                 pdfPath = newPdf.absolutePath,
                 thumbnailPath = if (hasThumb) newThumbFile.absolutePath else latestDoc.thumbnailPath,
-                pageCount = totalPages,
+                pageCount = outcome.totalPages,
                 fileSizeBytes = newPdf.length()
             )
             val res = store.mutateDocuments { list -> list.map { if (it.id == latestDoc.id) updatedDoc else it } }
@@ -277,7 +297,7 @@ class DocumentRepository(private val context: Context) {
                 if (hasThumb && latestDoc.thumbnailPath != null && latestDoc.thumbnailPath != newThumbFile.absolutePath) {
                     File(latestDoc.thumbnailPath).delete()
                 }
-                updatedDoc
+                DocumentBatchResult(updatedDoc, outcome.succeededCount, outcome.failedCount)
             } else {
                 newPdf.delete()
                 if (hasThumb) newThumbFile.delete()

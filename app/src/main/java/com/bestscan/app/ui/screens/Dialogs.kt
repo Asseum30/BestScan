@@ -86,6 +86,7 @@ fun SmartShareBottomSheet(
     onSharePdf: () -> Unit,
     onShareImages: () -> Unit,
     onShareLongImage: () -> Unit,
+    onSaveLongImageToGallery: () -> Unit = {},
     onShareWord: () -> Unit,
     onShareExcel: () -> Unit,
     onSaveDownloads: () -> Unit
@@ -129,6 +130,9 @@ fun SmartShareBottomSheet(
                 onDismiss(); onShareExcel()
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+            ShareOptionRow(Icons.Default.ViewDay, Color(0xFF0284C7), s.saveLongImageToGallery) {
+                onDismiss(); onSaveLongImageToGallery()
+            }
             ShareOptionRow(Icons.Default.Download, Color(0xFFF59E0B), s.saveToDownloads) {
                 onDismiss(); onSaveDownloads()
             }
@@ -196,6 +200,7 @@ fun PinDialog(
     isSettingNewPin: Boolean,
     storedPinHash: String? = null,
     documentName: String? = null,
+    sessionEpoch: Long = 1L,
     onDismiss: () -> Unit,
     onSuccess: (String?) -> Unit
 ) {
@@ -206,13 +211,14 @@ fun PinDialog(
 
     val isCurrentlyLocked = !storedPinHash.isNullOrBlank()
     // For locked documents in manage mode, user MUST verify the current PIN first before changing or removing it.
-    var currentPinVerified by remember(docId, storedPinHash) { mutableStateOf(!isCurrentlyLocked) }
+    // Keying on sessionEpoch resets verification state immediately whenever the app is backgrounded.
+    var currentPinVerified by remember(docId, storedPinHash, sessionEpoch) { mutableStateOf(!isCurrentlyLocked) }
     val needsVerificationNow = !isSettingNewPin || !currentPinVerified
 
-    var pinInput by remember(needsVerificationNow) { mutableStateOf("") }
-    var errorMsg by remember(needsVerificationNow) { mutableStateOf<String?>(null) }
-    var isChecking by remember { mutableStateOf(false) }
-    var cooldownSeconds by remember(docId) {
+    var pinInput by remember(needsVerificationNow, sessionEpoch) { mutableStateOf("") }
+    var errorMsg by remember(needsVerificationNow, sessionEpoch) { mutableStateOf<String?>(null) }
+    var isChecking by remember(sessionEpoch) { mutableStateOf(false) }
+    var cooldownSeconds by remember(docId, sessionEpoch) {
         mutableStateOf(((tracker.remainingCooldownMillis(docId) + 999L) / 1000L).toInt())
     }
 
@@ -308,28 +314,41 @@ fun PinDialog(
                         }
                         isChecking = true
                         val candidate = pinInput
+                        val capturedEpoch = sessionEpoch
                         scope.launch {
-                            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                com.bestscan.app.util.PinManager.verifyPin(candidate, storedPinHash)
+                            val verification = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                com.bestscan.app.util.PinManager.verifyPinDetailed(candidate, storedPinHash)
                             }
                             isChecking = false
-                            if (ok) {
-                                tracker.recordSuccess(docId)
-                                if (isSettingNewPin) {
-                                    currentPinVerified = true
-                                    pinInput = ""
-                                    errorMsg = null
-                                } else {
-                                    onSuccess(null)
-                                }
-                            } else {
-                                val delayMs = tracker.recordFailure(docId)
+                            if (capturedEpoch != sessionEpoch) {
                                 pinInput = ""
-                                if (delayMs > 0L) {
-                                    cooldownSeconds = ((delayMs + 999L) / 1000L).toInt()
-                                    errorMsg = null
-                                } else {
-                                    errorMsg = s.pinWrong
+                                return@launch
+                            }
+                            when (verification) {
+                                com.bestscan.app.util.PinVerificationResult.MATCH -> {
+                                    tracker.recordSuccess(docId)
+                                    if (isSettingNewPin) {
+                                        currentPinVerified = true
+                                        pinInput = ""
+                                        errorMsg = null
+                                    } else {
+                                        onSuccess(null)
+                                    }
+                                }
+                                com.bestscan.app.util.PinVerificationResult.MISMATCH -> {
+                                    val delayMs = tracker.recordFailure(docId)
+                                    pinInput = ""
+                                    if (delayMs > 0L) {
+                                        cooldownSeconds = ((delayMs + 999L) / 1000L).toInt()
+                                        errorMsg = null
+                                    } else {
+                                        errorMsg = s.pinWrong
+                                    }
+                                }
+                                com.bestscan.app.util.PinVerificationResult.CRYPTO_UNAVAILABLE -> {
+                                    // Never classify an unavailable crypto provider as an incorrect PIN or increment lockout.
+                                    pinInput = ""
+                                    errorMsg = s.errorCryptoUnavailable
                                 }
                             }
                         }

@@ -4,19 +4,25 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import com.bestscan.app.data.DocumentRepository
+import com.bestscan.app.data.MetadataStore
 import com.bestscan.app.i18n.AppLanguage
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.OcrHelper
+import com.bestscan.app.util.PageBatchOutcome
 import com.bestscan.app.util.PdfTools
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 
 enum class OperationErrorKind {
     CORRUPT_OR_ENCRYPTED_PDF,
     NO_APP_TO_HANDLE,
     METADATA_CORRUPTED,
+    LOW_STORAGE,
+    CRYPTO_UNAVAILABLE,
     GENERIC
 }
 
@@ -26,24 +32,38 @@ sealed class OperationResult<out T> {
 }
 
 /**
- * Use cases encapsulating PDF, OCR, import, export, and repository workflows
- * with uniform exception classification so callers always receive clean errors.
+ * Use cases encapsulating PDF, OCR, import, export, and repository workflows:
+ * - Strictly propagates Kotlin [CancellationException] without swallowing it.
+ * - Avoids catching broad [Throwable] (only catches [Exception] / [OutOfMemoryError]).
+ * - Differentiates low-storage errors from corrupted/encrypted PDFs.
+ * - Separates private Long Image sharing (`saveToGallery = false`) from explicit Gallery saves.
  */
 class DocumentUseCases(
     private val context: Context,
     val repository: DocumentRepository
 ) {
-    private fun classifyError(t: Throwable): OperationErrorKind = when (t) {
-        is InvalidPasswordException,
-        is SecurityException -> OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF
+    internal fun classifyError(e: Exception): OperationErrorKind = when {
+        MetadataStore.isLowStorageError(e) -> OperationErrorKind.LOW_STORAGE
+        e is InvalidPasswordException -> OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF
+        e is SecurityException -> OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF
+        e is IOException && isCorruptPdfMessage(e.message) -> OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF
         else -> {
-            val msg = t.message?.lowercase().orEmpty()
-            if (msg.contains("password") || msg.contains("pdf") || msg.contains("corrupt")) {
+            if (isCorruptPdfMessage(e.message)) {
                 OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF
             } else {
                 OperationErrorKind.GENERIC
             }
         }
+    }
+
+    private fun isCorruptPdfMessage(raw: String?): Boolean {
+        val msg = raw?.lowercase().orEmpty()
+        return msg.contains("password") ||
+            msg.contains("corrupt") ||
+            msg.contains("missing root object") ||
+            msg.contains("header doesn't contain versioninfo") ||
+            msg.contains("cannot create renderer") ||
+            msg.contains("invalid pdf")
     }
 
     suspend fun saveScannedDocument(
@@ -53,15 +73,15 @@ class DocumentUseCases(
         applyTimestamp: Boolean
     ): OperationResult<ScannedDocument> = runSafely {
         repository.saveScannedPdf(pdfUri, pageCount, scanMode, applyTimestamp)
-            ?: throw IllegalStateException("Save returned null")
+            ?: throw IOException("Save returned null")
     }
 
     suspend fun saveIdCard(pageUris: List<Uri>): OperationResult<ScannedDocument> = runSafely {
-        repository.saveIdCardDocument(pageUris) ?: throw IllegalStateException("ID card save failed")
+        repository.saveIdCardDocument(pageUris) ?: throw IOException("ID card save failed")
     }
 
-    suspend fun importImages(imageUris: List<Uri>): OperationResult<ScannedDocument> = runSafely {
-        repository.importImagesAsDocument(imageUris) ?: throw IllegalStateException("Import images failed")
+    suspend fun importImages(imageUris: List<Uri>): OperationResult<DocumentRepository.DocumentBatchResult> = runSafely {
+        repository.importImagesAsDocument(imageUris) ?: throw IOException("Import images failed")
     }
 
     suspend fun importPdf(pdfUri: Uri, displayName: String?): OperationResult<ScannedDocument> = runSafely {
@@ -70,11 +90,14 @@ class DocumentUseCases(
     }
 
     suspend fun createCollage(imageUris: List<Uri>): OperationResult<ScannedDocument> = runSafely {
-        repository.createCollageDocument(imageUris) ?: throw IllegalStateException("Collage failed")
+        repository.createCollageDocument(imageUris) ?: throw IOException("Collage failed")
     }
 
-    suspend fun appendPages(doc: ScannedDocument, imageUris: List<Uri>): OperationResult<ScannedDocument> = runSafely {
-        repository.appendPagesToDocument(doc, imageUris) ?: throw IllegalStateException("Append pages failed")
+    suspend fun appendPages(
+        doc: ScannedDocument,
+        imageUris: List<Uri>
+    ): OperationResult<DocumentRepository.DocumentBatchResult> = runSafely {
+        repository.appendPagesToDocument(doc, imageUris) ?: throw IOException("Append pages failed")
     }
 
     suspend fun signDocument(
@@ -84,14 +107,14 @@ class DocumentUseCases(
     ): OperationResult<ScannedDocument> = try {
         runSafely {
             repository.saveSignedDocument(doc, signatureBitmap, pageIndex)
-                ?: throw IllegalStateException("Sign failed")
+                ?: throw IOException("Sign failed")
         }
     } finally {
         if (!signatureBitmap.isRecycled) signatureBitmap.recycle()
     }
 
     suspend fun watermarkDocument(doc: ScannedDocument, text: String): OperationResult<ScannedDocument> = runSafely {
-        repository.saveWatermarkedDocument(doc, text) ?: throw IllegalStateException("Watermark failed")
+        repository.saveWatermarkedDocument(doc, text) ?: throw IOException("Watermark failed")
     }
 
     suspend fun editPages(
@@ -99,11 +122,11 @@ class DocumentUseCases(
         indices: List<Int>,
         asNewCopy: Boolean
     ): OperationResult<ScannedDocument> = runSafely {
-        repository.saveEditedPagesDocument(doc, indices, asNewCopy) ?: throw IllegalStateException("Page edit failed")
+        repository.saveEditedPagesDocument(doc, indices, asNewCopy) ?: throw IOException("Page edit failed")
     }
 
     suspend fun mergeDocuments(docs: List<ScannedDocument>, name: String): OperationResult<ScannedDocument> = runSafely {
-        repository.mergeDocuments(docs, name) ?: throw IllegalStateException("Merge failed")
+        repository.mergeDocuments(docs, name) ?: throw IOException("Merge failed")
     }
 
     suspend fun extractOcrText(doc: ScannedDocument, language: AppLanguage): OperationResult<String> = runSafely {
@@ -140,27 +163,42 @@ class DocumentUseCases(
         }
     }
 
-    suspend fun exportGalleryImages(doc: ScannedDocument): OperationResult<Int> = runSafely {
-        val count = withContext(Dispatchers.IO) {
+    suspend fun exportGalleryImages(doc: ScannedDocument): OperationResult<PageBatchOutcome> = runSafely {
+        val outcome = withContext(Dispatchers.IO) {
             PdfTools.exportPdfToGalleryImages(context, File(doc.pdfPath), doc.name)
         }
-        if (count <= 0) throw IllegalStateException("No gallery images exported")
-        count
+        if (outcome.succeededCount <= 0) throw IOException("No gallery images exported")
+        outcome
     }
 
-    suspend fun exportLongImages(doc: ScannedDocument): OperationResult<List<File>> = runSafely {
+    /**
+     * Generates private cached Long Image file(s) strictly for sharing (`saveToGallery = false`).
+     * Never writes to the public Gallery and never requires external storage permission.
+     */
+    suspend fun createLongImagesForShare(doc: ScannedDocument): OperationResult<List<File>> = runSafely {
         val files = withContext(Dispatchers.IO) {
-            PdfTools.exportPdfToLongImages(context, File(doc.pdfPath), doc.name, saveToGallery = true)
+            PdfTools.exportPdfToLongImages(context, File(doc.pdfPath), doc.name, saveToGallery = false)
         }
-        if (files.isEmpty()) throw IllegalStateException("Long image export failed")
+        if (files.isEmpty()) throw IOException("Long image share generation failed")
         files
+    }
+
+    /**
+     * Explicitly saves tiled/split Long Image part(s) to the public Gallery.
+     */
+    suspend fun saveLongImagesToGallery(doc: ScannedDocument): OperationResult<PageBatchOutcome> = runSafely {
+        val outcome = withContext(Dispatchers.IO) {
+            PdfTools.saveLongImagesToGallery(context, File(doc.pdfPath), doc.name)
+        }
+        if (outcome.succeededCount <= 0) throw IOException("Long image gallery save failed")
+        outcome
     }
 
     suspend fun exportToDownloads(doc: ScannedDocument): OperationResult<Boolean> = runSafely {
         val ok = withContext(Dispatchers.IO) {
             PdfTools.exportPdfToDownloads(context, File(doc.pdfPath), doc.name)
         }
-        if (!ok) throw IllegalStateException("Downloads export failed")
+        if (!ok) throw IOException("Downloads export failed")
         true
     }
 
@@ -170,11 +208,15 @@ class DocumentUseCases(
         }
         return try {
             OperationResult.Success(block())
-        } catch (t: Throwable) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: OutOfMemoryError) {
+            OperationResult.Failure(OperationErrorKind.GENERIC)
+        } catch (e: Exception) {
             if (repository.hasCorruptedMetadata) {
                 OperationResult.Failure(OperationErrorKind.METADATA_CORRUPTED)
             } else {
-                OperationResult.Failure(classifyError(t))
+                OperationResult.Failure(classifyError(e))
             }
         }
     }
