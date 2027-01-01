@@ -1,7 +1,5 @@
 package com.bestscan.app.ui.screens
 
-import android.graphics.BitmapFactory
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +23,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
@@ -32,14 +31,11 @@ import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -68,9 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -78,7 +72,6 @@ import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.DocumentFolder
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
-import java.io.File
 
 private enum class SortOption { DATE, NAME, SIZE }
 
@@ -113,7 +106,7 @@ fun FilesTab(
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var moveTargetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showMergeDialog by remember { mutableStateOf(false) }
-    var mergeNameInput by remember { mutableStateOf("BestScan Merged") }
+    var mergeNameInput by remember(s.defaultMergedName) { mutableStateOf(s.defaultMergedName) }
 
     val visibleDocs = remember(documents, searchQuery, selectedFolderId, sortOption) {
         documents
@@ -239,7 +232,7 @@ fun FilesTab(
             } else {
                 Box {
                     IconButton(onClick = { showSortMenu = true }) {
-                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = s.sortByDate)
                     }
                     DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
                         DropdownMenuItem(text = { Text(s.sortByDate) }, onClick = { sortOption = SortOption.DATE; showSortMenu = false })
@@ -250,11 +243,11 @@ fun FilesTab(
                 IconButton(onClick = { isGridView = !isGridView }) {
                     Icon(
                         if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                        contentDescription = null
+                        contentDescription = s.view
                     )
                 }
                 IconButton(onClick = { isMultiSelect = true; selectedIds.clear() }) {
-                    Icon(Icons.Default.CheckBox, contentDescription = null)
+                    Icon(Icons.Default.CheckBox, contentDescription = s.mergeModeTitle)
                 }
             }
         }
@@ -464,10 +457,6 @@ private fun FileListCard(
 ) {
     val s = LocalAppStrings.current
     var menuOpen by remember { mutableStateOf(false) }
-    val thumb = remember(doc.thumbnailPath, doc.isLocked) {
-        if (doc.isLocked) null
-        else doc.thumbnailPath?.let { if (File(it).exists()) BitmapFactory.decodeFile(it) else null }
-    }
 
     Card(
         modifier = Modifier
@@ -491,11 +480,11 @@ private fun FileListCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
-                when {
-                    doc.isLocked -> Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    thumb != null -> Image(thumb.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else -> Icon(Icons.Default.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                }
+                com.bestscan.app.ui.components.AsyncDocumentThumbnail(
+                    thumbnailPath = doc.thumbnailPath,
+                    isLocked = doc.isLocked,
+                    contentDescription = doc.name
+                )
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -515,7 +504,7 @@ private fun FileListCard(
                 }
                 Box {
                     IconButton(onClick = { menuOpen = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = null)
+                        Icon(Icons.Default.MoreVert, contentDescription = s.edit)
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         DropdownMenuItem(text = { Text(s.rename) }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = { menuOpen = false; onRename() })
@@ -535,10 +524,6 @@ private fun FileGridCard(
     onClick: () -> Unit
 ) {
     val s = LocalAppStrings.current
-    val thumb = remember(doc.thumbnailPath, doc.isLocked) {
-        if (doc.isLocked) null
-        else doc.thumbnailPath?.let { if (File(it).exists()) BitmapFactory.decodeFile(it) else null }
-    }
 
     Card(
         modifier = Modifier
@@ -557,11 +542,12 @@ private fun FileGridCard(
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
-                when {
-                    doc.isLocked -> Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
-                    thumb != null -> Image(thumb.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else -> Icon(Icons.Default.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
-                }
+                com.bestscan.app.ui.components.AsyncDocumentThumbnail(
+                    thumbnailPath = doc.thumbnailPath,
+                    isLocked = doc.isLocked,
+                    contentDescription = doc.name,
+                    iconSize = 36.dp
+                )
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(doc.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
+import kotlinx.coroutines.launch
 
 /**
  * Smart Share Bottom Sheet: Share as PDF, JPG Images (Messenger/Social), Long Image,
@@ -191,22 +192,60 @@ fun WatermarkDialog(
 
 @Composable
 fun PinDialog(
+    docId: String,
     isSettingNewPin: Boolean,
-    isCurrentlyLocked: Boolean = false,
-    expectedPin: String? = null,
+    storedPinHash: String? = null,
+    documentName: String? = null,
     onDismiss: () -> Unit,
     onSuccess: (String?) -> Unit
 ) {
     val s = LocalAppStrings.current
-    var pinInput by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val tracker = remember(context) { com.bestscan.app.util.PinAttemptTracker(context) }
+
+    val isCurrentlyLocked = !storedPinHash.isNullOrBlank()
+    // For locked documents in manage mode, user MUST verify the current PIN first before changing or removing it.
+    var currentPinVerified by remember(docId, storedPinHash) { mutableStateOf(!isCurrentlyLocked) }
+    val needsVerificationNow = !isSettingNewPin || !currentPinVerified
+
+    var pinInput by remember(needsVerificationNow) { mutableStateOf("") }
+    var errorMsg by remember(needsVerificationNow) { mutableStateOf<String?>(null) }
+    var isChecking by remember { mutableStateOf(false) }
+    var cooldownSeconds by remember(docId) {
+        mutableStateOf(((tracker.remainingCooldownMillis(docId) + 999L) / 1000L).toInt())
+    }
+
+    androidx.compose.runtime.LaunchedEffect(docId, cooldownSeconds) {
+        if (cooldownSeconds > 0) {
+            kotlinx.coroutines.delay(1_000L)
+            cooldownSeconds = ((tracker.remainingCooldownMillis(docId) + 999L) / 1000L).toInt()
+        }
+    }
+
+    val dialogTitle = when {
+        !isSettingNewPin -> s.pinEnterTitle
+        !currentPinVerified -> s.pinVerifyCurrentTitle
+        else -> s.pinSetTitle
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isChecking) onDismiss() },
         icon = { Icon(Icons.Default.Lock, contentDescription = null) },
-        title = { Text(if (isSettingNewPin) s.pinSetTitle else s.pinEnterTitle) },
+        title = { Text(dialogTitle) },
         text = {
             Column {
+                if (!documentName.isNullOrBlank()) {
+                    Text(
+                        text = documentName,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
                 OutlinedTextField(
                     value = pinInput,
                     onValueChange = {
@@ -216,19 +255,41 @@ fun PinDialog(
                         }
                     },
                     label = { Text(s.pinHint) },
+                    enabled = !isChecking && cooldownSeconds == 0,
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth()
                 )
-                errorMsg?.let {
+
+                if (cooldownSeconds > 0) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = String.format(java.util.Locale.getDefault(), s.pinWaitSeconds, cooldownSeconds),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    errorMsg?.let {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-                if (isSettingNewPin && isCurrentlyLocked) {
+
+                if (isSettingNewPin && currentPinVerified) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = s.pinForgotWarning,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                if (isSettingNewPin && isCurrentlyLocked && currentPinVerified) {
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(
                         onClick = { onSuccess(null) },
+                        enabled = !isChecking,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(s.unlockDoc)
@@ -239,21 +300,51 @@ fun PinDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (isSettingNewPin) {
+                    if (needsVerificationNow) {
+                        val remaining = tracker.remainingCooldownMillis(docId)
+                        if (remaining > 0L) {
+                            cooldownSeconds = ((remaining + 999L) / 1000L).toInt()
+                            return@Button
+                        }
+                        isChecking = true
+                        val candidate = pinInput
+                        scope.launch {
+                            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                com.bestscan.app.util.PinManager.verifyPin(candidate, storedPinHash)
+                            }
+                            isChecking = false
+                            if (ok) {
+                                tracker.recordSuccess(docId)
+                                if (isSettingNewPin) {
+                                    currentPinVerified = true
+                                    pinInput = ""
+                                    errorMsg = null
+                                } else {
+                                    onSuccess(null)
+                                }
+                            } else {
+                                val delayMs = tracker.recordFailure(docId)
+                                pinInput = ""
+                                if (delayMs > 0L) {
+                                    cooldownSeconds = ((delayMs + 999L) / 1000L).toInt()
+                                    errorMsg = null
+                                } else {
+                                    errorMsg = s.pinWrong
+                                }
+                            }
+                        }
+                    } else {
                         if (pinInput.length >= 4) onSuccess(pinInput)
                         else errorMsg = s.pinHint
-                    } else {
-                        if (pinInput == expectedPin) onSuccess(pinInput)
-                        else errorMsg = s.pinWrong
                     }
                 },
-                enabled = pinInput.length >= 4
+                enabled = pinInput.length >= 4 && !isChecking && cooldownSeconds == 0
             ) {
                 Text(s.ok)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(s.cancel) }
+            TextButton(onClick = onDismiss, enabled = !isChecking) { Text(s.cancel) }
         }
     )
 }
@@ -483,8 +574,12 @@ fun QrResultDialog(
 ) {
     val s = LocalAppStrings.current
     val context = LocalContext.current
-    val isUrl = rawValue.startsWith("http://", ignoreCase = true) ||
-        rawValue.startsWith("https://", ignoreCase = true)
+    val isUrl = remember(rawValue) {
+        val trimmed = rawValue.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase()
+        (scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -497,7 +592,8 @@ fun QrResultDialog(
                 if (isUrl) {
                     OutlinedButton(
                         onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawValue)))
+                            val ok = PdfTools.safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(rawValue.trim())))
+                            if (!ok) Toast.makeText(context, s.errorNoApp, Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
