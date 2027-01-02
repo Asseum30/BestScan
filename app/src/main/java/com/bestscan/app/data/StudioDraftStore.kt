@@ -33,18 +33,33 @@ data class PersistedStudioDraft(
     val pages: List<StudioPageState>
 )
 
+enum class DraftReconcileOutcomeKind {
+    NONE,
+    LOADED,
+    TEMPORARILY_UNAVAILABLE,
+    INVALID_QUARANTINED,
+    PROVEN_RETIRED
+}
+
 /**
  * Durable, private, atomic Studio draft store under `filesDir/studio_drafts/` (excluded from
  * Android cloud backup and device transfer via `allowBackup=false`, `backup_rules.xml`, and
  * `data_extraction_rules.xml`).
  *
  * Guarantees:
- * - Atomic manifest persistence (`tmp` + `flush` + `fd.sync` + rename) so fresh scans survive
- *   genuine Android process death without duplicating entries in the document library.
+ * - Atomic manifest persistence (`tmp` + `flush` + `fd.sync` + reversible atomic rename) so fresh
+ *   scans survive genuine Android process death without duplicating entries in the document library.
  * - Locked document drafts encrypt BOTH page previews and manifest JSON via [DocumentCrypto]
  *   (AES-256-GCM) so zero protected metadata or page imagery sits in plaintext on disk.
- * - Cold-start reconciliation validates every referenced file and matches live library metadata
- *   BEFORE cleaning orphan draft directories.
+ * - Cold-start reconciliation distinguishes:
+ *   1. Transient I/O / crypto unavailability or untrusted/missing library metadata or pending
+ *      document protection recovery -> keeps locked content inaccessible and retains manifest +
+ *      encrypted files on disk for later retry.
+ *   2. Invalid/corrupted manifest or missing draft artifacts -> isolates the unrecoverable manifest
+ *      in a private `quarantine/` directory without blindly deleting unrelated sessions (and
+ *      immediately deletes any unencrypted page/signature file violating locked-draft protection).
+ *   3. Proven retirement (target document deleted/replaced in a trusted library, or explicit
+ *      discard) -> removes manifest and retires the obsolete session directory cleanly.
  * - Explicit discard or successful commit removes `draft_manifest.json` FIRST so a discarded or
  *   committed draft can never be resurrected after an interrupted cleanup.
  */
@@ -52,7 +67,8 @@ class StudioDraftStore(
     val draftsRoot: File,
     private val crypto: FileCryptoOperations = DocumentCrypto,
     private val decryptBytesFn: (File) -> ByteArray = { DocumentCrypto.decryptToBytes(it) },
-    private val writeEncryptedBytesFn: (File, ByteArray) -> Boolean = { f, b -> DocumentCrypto.writeEncryptedBytes(f, b) }
+    private val writeEncryptedBytesFn: (File, ByteArray) -> Boolean = { f, b -> DocumentCrypto.writeEncryptedBytes(f, b) },
+    private val writePlainBytesFn: ((File, ByteArray) -> Boolean)? = null
 ) {
     constructor(context: Context) : this(
         draftsRoot = File(context.filesDir, "studio_drafts")
@@ -60,13 +76,25 @@ class StudioDraftStore(
 
     companion object {
         private const val MANIFEST_NAME = "draft_manifest.json"
+        private const val QUARANTINE_DIR_NAME = "quarantine"
         private const val MANIFEST_VERSION = 1
     }
 
     private val manifestFile: File
         get() = File(draftsRoot, MANIFEST_NAME)
 
+    private val quarantineDir: File
+        get() = File(draftsRoot, QUARANTINE_DIR_NAME)
+
     private val lock = Any()
+
+    @Volatile
+    var lastReconcileOutcome: DraftReconcileOutcomeKind = DraftReconcileOutcomeKind.NONE
+        private set
+
+    fun hasPendingManifest(): Boolean = synchronized(lock) {
+        manifestFile.isFile
+    }
 
     fun createSessionDir(prefix: String): File {
         if (!draftsRoot.exists()) draftsRoot.mkdirs()
@@ -92,7 +120,7 @@ class StudioDraftStore(
                     throw IOException("Failed to compress signature PNG")
                 }
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                fos.fd.sync()
             }
             if (!target.isFile || target.length() <= 0L) {
                 runCatching { target.delete() }
@@ -122,13 +150,14 @@ class StudioDraftStore(
         return if (draft.isLockedSource) {
             writeEncryptedBytesFn(manifestFile, json)
         } else {
-            writePlainAtomic(manifestFile, json)
+            val writer = writePlainBytesFn ?: ::writePlainAtomic
+            writer(manifestFile, json)
         }
     }
 
     /**
-     * Deletes the active manifest FIRST (preventing any resurrection after crash),
-     * then cleans up the session directory and any orphan directories in [draftsRoot].
+     * Deliberate discard / committed cleanup: deletes the active manifest FIRST (preventing any
+     * resurrection after crash), then cleans up the session directory and orphan directories.
      */
     fun clearActiveDraft(sessionDirToDelete: File? = null) = synchronized(lock) {
         runCatching { manifestFile.delete() }
@@ -136,86 +165,194 @@ class StudioDraftStore(
             runCatching { sessionDirToDelete.deleteRecursively() }
         }
         pruneOrphanSessions(keepSessionDirName = null)
+        lastReconcileOutcome = DraftReconcileOutcomeKind.NONE
     }
 
     /**
      * Cold-start reconciliation: validates any persisted draft against [libraryDocs] BEFORE
      * pruning stale/orphan session directories. Never modifies `filesDir/documents` or
      * `recovery_unindexed.json`.
+     *
+     * Never deletes a potentially live draft solely because a manifest read, decryption,
+     * library metadata check, or security-state check temporarily failed.
      */
     fun reconcileAndLoadDraft(
         libraryDocs: List<ScannedDocument>,
-        unavailableDocIds: Set<String> = emptySet()
+        unavailableDocIds: Set<String> = emptySet(),
+        libraryTrusted: Boolean = true
     ): PersistedStudioDraft? = synchronized(lock) {
-        if (!draftsRoot.exists()) return null
-        if (!manifestFile.isFile || manifestFile.length() <= 0L) {
+        if (!draftsRoot.exists()) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.NONE
+            return null
+        }
+        if (!manifestFile.exists()) {
             pruneOrphanSessions(keepSessionDirName = null)
+            lastReconcileOutcome = DraftReconcileOutcomeKind.NONE
+            return null
+        }
+        if (!manifestFile.isFile || manifestFile.length() <= 0L) {
+            quarantineManifest("empty_or_invalid")
+            lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
             return null
         }
 
-        val parsed = runCatching {
-            val rawBytes = if (crypto.isEncrypted(manifestFile)) {
+        // Step 1: Read/decrypt manifest bytes. Transient I/O or crypto failures MUST preserve the
+        // manifest and all encrypted draft files on disk while keeping locked content hidden.
+        val rawBytes: ByteArray = try {
+            if (crypto.isEncrypted(manifestFile)) {
                 decryptBytesFn(manifestFile)
             } else {
                 manifestFile.readBytes()
             }
-            deserializeDraft(JSONObject(String(rawBytes, Charsets.UTF_8)))
-        }.getOrNull()
-
-        if (parsed == null || !isDraftValid(parsed, libraryDocs, unavailableDocIds)) {
-            runCatching { manifestFile.delete() }
-            pruneOrphanSessions(keepSessionDirName = null)
+        } catch (_: IOException) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
+            return null
+        } catch (_: java.security.GeneralSecurityException) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
+            return null
+        } catch (_: SecurityException) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
+            return null
+        } catch (_: IllegalStateException) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
             return null
         }
 
+        // Step 2: Parse JSON structure. Malformed/corrupt JSON is quarantined without wiping sessions.
+        val parsed: PersistedStudioDraft = try {
+            deserializeDraft(JSONObject(String(rawBytes, Charsets.UTF_8)))
+        } catch (_: org.json.JSONException) {
+            quarantineManifest("corrupt_json")
+            lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+            return null
+        } catch (_: IllegalArgumentException) {
+            quarantineManifest("invalid_fields")
+            lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+            return null
+        }
+
+        // Step 3: Validate draft directory, page files, and encryption invariants.
+        when (validateDraftFiles(parsed)) {
+            FileValidationResult.VALID -> Unit
+            FileValidationResult.INVALID_STRUCTURE -> {
+                quarantineManifest("invalid_structure")
+                lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+                return null
+            }
+            FileValidationResult.PLAINTEXT_LEAK_REMOVED -> {
+                // Sensitive unencrypted files inside a locked draft were purged; isolate broken manifest.
+                quarantineManifest("unencrypted_locked_artifact")
+                lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+                return null
+            }
+        }
+
+        // Step 4: Validate against library metadata. If library metadata is missing/corrupted/untrusted,
+        // NEVER delete the draft — keep it retained for retry once library recovery succeeds.
+        if (!libraryTrusted) {
+            lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
+            return null
+        }
+
+        if (parsed.editingExistingDocId != null) {
+            // If the target doc is temporarily blocked for protection recovery, keep the encrypted draft
+            // inaccessible AND intact on disk rather than destroying it.
+            if (unavailableDocIds.contains(parsed.editingExistingDocId)) {
+                lastReconcileOutcome = DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE
+                return null
+            }
+            val doc = libraryDocs.find { it.id == parsed.editingExistingDocId }
+            if (doc == null) {
+                // Proven retirement: document no longer exists in a trusted library.
+                retireDraft(parsed.sessionDir)
+                lastReconcileOutcome = DraftReconcileOutcomeKind.PROVEN_RETIRED
+                return null
+            }
+            val alreadyReplaced = (parsed.sourcePdfPath != null && doc.pdfPath != parsed.sourcePdfPath) ||
+                (parsed.sourcePageCount > 0 && doc.pageCount != parsed.sourcePageCount)
+            if (alreadyReplaced) {
+                // Proven retirement: document has moved on to a newer committed revision.
+                retireDraft(parsed.sessionDir)
+                lastReconcileOutcome = DraftReconcileOutcomeKind.PROVEN_RETIRED
+                return null
+            }
+            if (doc.isLocked && !parsed.isLockedSource) {
+                // Security protection: target document is now locked, so retire any plaintext draft.
+                retireDraft(parsed.sessionDir)
+                lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+                return null
+            }
+        }
+
         pruneOrphanSessions(keepSessionDirName = parsed.sessionDir.name)
+        lastReconcileOutcome = DraftReconcileOutcomeKind.LOADED
         return parsed
     }
 
-    private fun isDraftValid(
-        draft: PersistedStudioDraft,
-        libraryDocs: List<ScannedDocument>,
-        unavailableDocIds: Set<String>
-    ): Boolean {
-        if (draft.pages.isEmpty()) return false
-        if (!isInsideDraftsRoot(draft.sessionDir) || !draft.sessionDir.isDirectory) return false
+    private enum class FileValidationResult {
+        VALID,
+        INVALID_STRUCTURE,
+        PLAINTEXT_LEAK_REMOVED
+    }
 
-        // Every referenced page file must reside inside sessionDir and exist non-empty.
+    private fun validateDraftFiles(draft: PersistedStudioDraft): FileValidationResult {
+        if (draft.pages.isEmpty()) return FileValidationResult.INVALID_STRUCTURE
+        if (!isInsideDraftsRoot(draft.sessionDir) || !draft.sessionDir.isDirectory) {
+            return FileValidationResult.INVALID_STRUCTURE
+        }
+        var plaintextLeakFound = false
         for (page in draft.pages) {
             val file = page.sourceFile
             if (!isInsideDir(file, draft.sessionDir) || !file.isFile || file.length() <= 0L) {
-                return false
+                return FileValidationResult.INVALID_STRUCTURE
             }
             if (draft.isLockedSource && !crypto.isEncrypted(file)) {
-                return false
+                runCatching { file.delete() }
+                plaintextLeakFound = true
             }
             if (!page.signatureFilePath.isNullOrBlank()) {
                 val sigFile = File(page.signatureFilePath)
                 if (!isInsideDir(sigFile, draft.sessionDir) || !sigFile.isFile || sigFile.length() <= 0L) {
-                    return false
+                    return FileValidationResult.INVALID_STRUCTURE
                 }
                 if (draft.isLockedSource && !crypto.isEncrypted(sigFile)) {
-                    return false
+                    runCatching { sigFile.delete() }
+                    plaintextLeakFound = true
                 }
             }
         }
+        return if (plaintextLeakFound) FileValidationResult.PLAINTEXT_LEAK_REMOVED else FileValidationResult.VALID
+    }
 
-        // If editing an existing document, verify it still exists, is not blocked, and wasn't already replaced.
-        if (draft.editingExistingDocId != null) {
-            if (unavailableDocIds.contains(draft.editingExistingDocId)) return false
-            val doc = libraryDocs.find { it.id == draft.editingExistingDocId } ?: return false
-            if (draft.sourcePdfPath != null && doc.pdfPath != draft.sourcePdfPath) return false
-            if (draft.sourcePageCount > 0 && doc.pageCount != draft.sourcePageCount) return false
-            if (doc.isLocked && !draft.isLockedSource) return false
+    private fun retireDraft(sessionDir: File) {
+        runCatching { manifestFile.delete() }
+        if (isInsideDraftsRoot(sessionDir)) {
+            runCatching { sessionDir.deleteRecursively() }
         }
+        pruneOrphanSessions(keepSessionDirName = null)
+    }
 
-        return true
+    private fun quarantineManifest(reason: String) {
+        if (!manifestFile.exists()) return
+        runCatching {
+            if (!quarantineDir.exists()) quarantineDir.mkdirs()
+            val target = File(
+                quarantineDir,
+                "${reason}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.bad"
+            )
+            if (!manifestFile.renameTo(target)) {
+                manifestFile.delete()
+            }
+        }.onFailure {
+            runCatching { manifestFile.delete() }
+        }
     }
 
     private fun pruneOrphanSessions(keepSessionDirName: String?) {
         val children = draftsRoot.listFiles() ?: return
         for (child in children) {
             if (child.name == MANIFEST_NAME) continue
+            if (child.name == QUARANTINE_DIR_NAME) continue
             if (keepSessionDirName != null && child.name == keepSessionDirName) continue
             runCatching { child.deleteRecursively() }
         }
@@ -231,7 +368,7 @@ class StudioDraftStore(
         false
     }
 
-    private fun writePlainAtomic(target: File, bytes: ByteArray): Boolean {
+    internal fun writePlainAtomic(target: File, bytes: ByteArray): Boolean {
         val parent = target.parentFile ?: return false
         if (!parent.exists() && !parent.mkdirs()) return false
         val tmp = File(parent, "${target.name}.${UUID.randomUUID().toString().take(8)}.tmp")
@@ -239,11 +376,23 @@ class StudioDraftStore(
             FileOutputStream(tmp).use { fos ->
                 fos.write(bytes)
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                fos.fd.sync()
             }
             if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                runCatching { tmp.delete() }
+                // Reversible backup-swap fallback so the previous manifest is never truncated on failure
+                val origBackup = File(parent, "${target.name}.${UUID.randomUUID().toString().take(8)}.orig.tmp")
+                if (target.exists() && !target.renameTo(origBackup)) {
+                    throw IOException("Failed to preserve previous ${target.name} before swap")
+                }
+                if (!tmp.renameTo(target)) {
+                    if (origBackup.exists()) {
+                        origBackup.renameTo(target)
+                    }
+                    throw IOException("Failed to swap ${tmp.name} into ${target.name}")
+                }
+                if (origBackup.exists()) {
+                    runCatching { origBackup.delete() }
+                }
             }
             true
         } catch (_: Exception) {

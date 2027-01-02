@@ -237,4 +237,147 @@ class StudioDraftStoreTest {
             ).needsDiscardConfirmation
         )
     }
+
+    @Test
+    fun reconcile_untrustedLibraryMetadataAndUnavailableDoc_preserveDraftIntactForRetry() {
+        val crypto = createTestCryptoEngine()
+        val root = File(tempFolder.root, "studio_drafts_untrusted")
+        val store = StudioDraftStore(root, crypto, crypto::decryptToBytes, crypto::writeEncryptedBytes)
+
+        val sessionDir = store.createSessionDir("doc")
+        val pageFile = File(sessionDir, "locked_page.jpg").apply { writeBytes("secret-page".toByteArray()) }
+        assertTrue(crypto.encryptFileInPlace(pageFile))
+
+        val doc = ScannedDocument(
+            id = "doc-protected",
+            name = "ProtectedDoc",
+            pdfPath = "/tmp/protected.pdf",
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 1L,
+            pinHash = "pbkdf2\$100000\$aa\$bb"
+        )
+        val draft = PersistedStudioDraft(
+            sessionId = "sess-protected",
+            sessionDir = sessionDir,
+            initialTitle = doc.name,
+            currentTitle = "EditedProtected",
+            scanMode = "PDF",
+            applyTimestamp = false,
+            editingExistingDocId = doc.id,
+            sourcePdfPath = doc.pdfPath,
+            sourcePageCount = 1,
+            canRetake = false,
+            selectedPageIndex = 0,
+            isLockedSource = true,
+            pages = listOf(StudioPageState(sourceFile = pageFile, sourcePageIndex = 0))
+        )
+        assertTrue(store.saveManifest(draft))
+
+        // 1. Untrusted / missing library metadata -> must hide draft AND retain files on disk
+        assertNull(store.reconcileAndLoadDraft(emptyList(), libraryTrusted = false))
+        assertEquals(DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE, store.lastReconcileOutcome)
+        assertTrue("Manifest must remain on disk during untrusted metadata state", store.hasPendingManifest())
+        assertTrue("Encrypted page must remain on disk", pageFile.isFile)
+        assertTrue(crypto.isEncrypted(pageFile))
+
+        // 2. Target doc temporarily blocked in unavailableDocIds -> must hide draft AND retain files on disk
+        assertNull(store.reconcileAndLoadDraft(listOf(doc), unavailableDocIds = setOf(doc.id), libraryTrusted = true))
+        assertEquals(DraftReconcileOutcomeKind.TEMPORARILY_UNAVAILABLE, store.lastReconcileOutcome)
+        assertTrue(store.hasPendingManifest())
+        assertTrue(pageFile.isFile)
+
+        // 3. Once library metadata & security state recover -> draft restores cleanly!
+        val recovered = store.reconcileAndLoadDraft(listOf(doc), unavailableDocIds = emptySet(), libraryTrusted = true)
+        assertNotNull(recovered)
+        assertEquals(DraftReconcileOutcomeKind.LOADED, store.lastReconcileOutcome)
+        assertEquals("EditedProtected", recovered!!.currentTitle)
+    }
+
+    @Test
+    fun reconcile_corruptJson_quarantinesBadManifestWithoutWipingSessionDirs_andUnencryptedLeakIsPurged() {
+        val crypto = createTestCryptoEngine()
+        val root = File(tempFolder.root, "studio_drafts_corrupt")
+        val store = StudioDraftStore(root, crypto, crypto::decryptToBytes, crypto::writeEncryptedBytes)
+
+        val existingSession = store.createSessionDir("scan")
+        val validPage = File(existingSession, "keep.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        File(root, "draft_manifest.json").writeText("{not-valid-json")
+
+        assertNull(store.reconcileAndLoadDraft(emptyList()))
+        assertEquals(DraftReconcileOutcomeKind.INVALID_QUARANTINED, store.lastReconcileOutcome)
+        assertFalse("Corrupt manifest must be quarantined out of active path", File(root, "draft_manifest.json").exists())
+        val quarantineFiles = File(root, "quarantine").listFiles().orEmpty()
+        assertTrue("Corrupt manifest should be isolated in quarantine/", quarantineFiles.isNotEmpty())
+        assertTrue("Existing session directory must NOT be blindly deleted on corrupt manifest", validPage.isFile)
+
+        // Security violation: locked draft referencing an unencrypted page -> plaintext file purged & manifest quarantined
+        val leakDir = store.createSessionDir("leak")
+        val plainLeak = File(leakDir, "plain_secret.jpg").apply { writeBytes("plaintext-leak".toByteArray()) }
+        val lockedDoc = ScannedDocument("d1", "Sec", "/tmp/s.pdf", null, 1, 1L, pinHash = "hash")
+        val badLockedDraft = PersistedStudioDraft(
+            sessionId = "sess-leak",
+            sessionDir = leakDir,
+            initialTitle = "Sec",
+            currentTitle = "Sec",
+            scanMode = "PDF",
+            applyTimestamp = false,
+            editingExistingDocId = lockedDoc.id,
+            sourcePdfPath = lockedDoc.pdfPath,
+            sourcePageCount = 1,
+            canRetake = false,
+            selectedPageIndex = 0,
+            isLockedSource = true,
+            pages = listOf(StudioPageState(sourceFile = plainLeak, sourcePageIndex = 0))
+        )
+        assertTrue(store.saveManifest(badLockedDraft))
+        assertNull(store.reconcileAndLoadDraft(listOf(lockedDoc)))
+        assertEquals(DraftReconcileOutcomeKind.INVALID_QUARANTINED, store.lastReconcileOutcome)
+        assertFalse("Plaintext leak inside locked draft must be deleted immediately", plainLeak.exists())
+    }
+
+    @Test
+    fun saveManifest_writeFailure_preservesLastKnownGoodManifest() {
+        val crypto = createTestCryptoEngine()
+        val root = File(tempFolder.root, "studio_drafts_writefail")
+        var failWrites = false
+        val store = StudioDraftStore(
+            draftsRoot = root,
+            crypto = crypto,
+            decryptBytesFn = crypto::decryptToBytes,
+            writeEncryptedBytesFn = { f, b -> if (failWrites) false else crypto.writeEncryptedBytes(f, b) },
+            writePlainBytesFn = { f, b -> if (failWrites) false else {
+                File(root, "tmp_ok").writeBytes(b)
+                File(root, "tmp_ok").renameTo(f)
+            } }
+        )
+
+        val dir = store.createSessionDir("scan")
+        val page = File(dir, "p1.jpg").apply { writeBytes(byteArrayOf(5, 6, 7)) }
+        val v1 = PersistedStudioDraft(
+            sessionId = "sess-w",
+            sessionDir = dir,
+            initialTitle = "V1",
+            currentTitle = "V1",
+            scanMode = "PDF",
+            applyTimestamp = false,
+            editingExistingDocId = null,
+            sourcePdfPath = null,
+            sourcePageCount = 1,
+            canRetake = true,
+            selectedPageIndex = 0,
+            isLockedSource = false,
+            pages = listOf(StudioPageState(sourceFile = page))
+        )
+        assertTrue(store.saveManifest(v1))
+
+        failWrites = true
+        assertFalse(store.saveManifest(v1.copy(currentTitle = "V2_Failed")))
+
+        // Last known good manifest (V1) must remain intact and recoverable
+        failWrites = false
+        val restored = store.reconcileAndLoadDraft(emptyList())
+        assertNotNull(restored)
+        assertEquals("V1", restored!!.currentTitle)
+    }
 }

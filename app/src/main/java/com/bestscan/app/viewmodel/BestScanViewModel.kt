@@ -67,7 +67,9 @@ data class StudioSession(
     val canRetake: Boolean = false,
     val isLockedSource: Boolean = false,
     val errorKind: OperationErrorKind? = null,
-    val pendingRetryShareAfterSave: Boolean = false
+    val pendingRetryShareAfterSave: Boolean = false,
+    val draftDurablyPersisted: Boolean = true,
+    val isDraftPersistenceError: Boolean = false
 ) {
     val safeSelectedIndex: Int
         get() = selectedPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
@@ -175,6 +177,8 @@ class BestScanViewModel internal constructor(
     private val draftPersistMutex = kotlinx.coroutines.sync.Mutex()
     private val latestDraftSnapshot = java.util.concurrent.atomic.AtomicReference<com.bestscan.app.data.PersistedStudioDraft?>(null)
     @Volatile
+    private var lastCommittedDraft: com.bestscan.app.data.PersistedStudioDraft? = null
+    @Volatile
     private var draftPersistJob: kotlinx.coroutines.Job? = null
 
     private val initialLanguagePair = prefs.resolveLanguage()
@@ -248,12 +252,19 @@ class BestScanViewModel internal constructor(
             syncRepositorySecurityState(docs = docs, folders = folders, markLibraryLoaded = true)
             // Cold-start durable draft reconciliation BEFORE any draft cleanup
             val restored = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                studioDraftStore.reconcileAndLoadDraft(
-                    libraryDocs = docs,
-                    unavailableDocIds = repository.inconsistentProtectionDocIds
-                )
+                draftPersistMutex.lock()
+                try {
+                    studioDraftStore.reconcileAndLoadDraft(
+                        libraryDocs = docs,
+                        unavailableDocIds = repository.inconsistentProtectionDocIds,
+                        libraryTrusted = repository.hasTrustedLibraryMetadata
+                    )
+                } finally {
+                    draftPersistMutex.unlock()
+                }
             }
             if (restored != null && _uiState.value.studioSession == null) {
+                lastCommittedDraft = restored
                 _uiState.update { state ->
                     if (state.studioSession != null) {
                         state
@@ -272,7 +283,9 @@ class BestScanViewModel internal constructor(
                                 sourcePdfPath = restored.sourcePdfPath,
                                 sourcePageCount = restored.sourcePageCount,
                                 canRetake = restored.canRetake,
-                                isLockedSource = restored.isLockedSource
+                                isLockedSource = restored.isLockedSource,
+                                draftDurablyPersisted = true,
+                                isDraftPersistenceError = false
                             ),
                             studioLockedHidden = restored.isLockedSource
                         )
@@ -291,18 +304,16 @@ class BestScanViewModel internal constructor(
         if (inconsistentIds.isNotEmpty()) {
             sessionAuth.revokeAll(inconsistentIds)
         }
-        var orphanStudioDir: File? = null
         _uiState.update { state ->
             val clearActive = state.activeDocumentId != null && inconsistentIds.contains(state.activeDocumentId)
             if (clearActive) {
                 savedStateHandle[KEY_ACTIVE_DOC_ID] = null
             }
             val clearOcr = state.quickOcrSourceDocId != null && inconsistentIds.contains(state.quickOcrSourceDocId)
-            val clearStudio = state.studioSession?.editingExistingDocId != null &&
+            // Detach UI access to a Studio draft whose source doc entered inconsistent protection state
+            // WITHOUT deleting the encrypted draft on disk so it remains recoverable once resolved.
+            val detachStudio = state.studioSession?.editingExistingDocId != null &&
                 inconsistentIds.contains(state.studioSession.editingExistingDocId)
-            if (clearStudio) {
-                orphanStudioDir = state.studioSession?.sessionDir
-            }
             state.copy(
                 documents = docs ?: state.documents,
                 folders = folders ?: state.folders,
@@ -322,13 +333,9 @@ class BestScanViewModel internal constructor(
                 inconsistentProtectionDocIds = inconsistentIds,
                 quickOcrResult = if (clearOcr) null else state.quickOcrResult,
                 quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId,
-                studioSession = if (clearStudio) null else state.studioSession,
-                studioLockedHidden = if (clearStudio) false else state.studioLockedHidden
+                studioSession = if (detachStudio) null else state.studioSession,
+                studioLockedHidden = if (detachStudio) false else state.studioLockedHidden
             )
-        }
-        orphanStudioDir?.let { dir ->
-            draftPersistJob?.cancel()
-            viewModelScope.launch(Dispatchers.IO) { studioDraftStore.clearActiveDraft(dir) }
         }
     }
 
@@ -554,7 +561,40 @@ class BestScanViewModel internal constructor(
             try {
                 while (true) {
                     val snap = latestDraftSnapshot.getAndSet(null) ?: break
-                    studioDraftStore.saveManifest(snap)
+                    val ok = studioDraftStore.saveManifest(snap)
+                    if (ok) {
+                        lastCommittedDraft = snap
+                        _uiState.update { state ->
+                            val current = state.studioSession
+                            if (current != null && current.sessionId == snap.sessionId) {
+                                state.copy(
+                                    studioSession = current.copy(
+                                        draftDurablyPersisted = true,
+                                        errorKind = if (current.isDraftPersistenceError) null else current.errorKind,
+                                        isDraftPersistenceError = false
+                                    )
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    } else {
+                        _uiState.update { state ->
+                            val current = state.studioSession
+                            if (current != null && current.sessionId == snap.sessionId) {
+                                state.copy(
+                                    studioSession = current.copy(
+                                        draftDurablyPersisted = false,
+                                        errorKind = OperationErrorKind.DRAFT_PERSIST_FAILED,
+                                        isDraftPersistenceError = true
+                                    )
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                        break
+                    }
                 }
             } finally {
                 draftPersistMutex.unlock()
@@ -562,19 +602,84 @@ class BestScanViewModel internal constructor(
         }
     }
 
-    internal suspend fun flushPendingDraftPersistence() {
+    internal suspend fun flushPendingDraftPersistence(): Boolean {
         draftPersistJob?.join()
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
+        return kotlinx.coroutines.withContext(Dispatchers.IO) {
             draftPersistMutex.lock()
             try {
+                var allSucceeded = true
                 while (true) {
                     val snap = latestDraftSnapshot.getAndSet(null) ?: break
-                    studioDraftStore.saveManifest(snap)
+                    val ok = studioDraftStore.saveManifest(snap)
+                    if (ok) {
+                        lastCommittedDraft = snap
+                        _uiState.update { state ->
+                            val current = state.studioSession
+                            if (current != null && current.sessionId == snap.sessionId) {
+                                state.copy(
+                                    studioSession = current.copy(
+                                        draftDurablyPersisted = true,
+                                        errorKind = if (current.isDraftPersistenceError) null else current.errorKind,
+                                        isDraftPersistenceError = false
+                                    )
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    } else {
+                        allSucceeded = false
+                        _uiState.update { state ->
+                            val current = state.studioSession
+                            if (current != null && current.sessionId == snap.sessionId) {
+                                state.copy(
+                                    studioSession = current.copy(
+                                        draftDurablyPersisted = false,
+                                        errorKind = OperationErrorKind.DRAFT_PERSIST_FAILED,
+                                        isDraftPersistenceError = true
+                                    )
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                        break
+                    }
                 }
+                val current = _uiState.value.studioSession
+                allSucceeded && (current == null || current.draftDurablyPersisted)
             } finally {
                 draftPersistMutex.unlock()
             }
         }
+    }
+
+    fun retryStudioDraftPersistence() {
+        val current = _uiState.value.studioSession ?: return
+        if (_uiState.value.isStudioSaving) return
+        persistStudioSessionAsync(current)
+    }
+
+    /**
+     * Detaches the active Studio session from in-memory UI state WITHOUT deleting the draft
+     * manifest or encrypted files on disk (used when a security-state check temporarily blocks
+     * the target document).
+     */
+    fun detachUnavailableStudioSession() {
+        pendingRetakePageIndex = null
+        latestDraftSnapshot.set(null)
+        _uiState.update { it.copy(studioSession = null, studioLockedHidden = false) }
+    }
+
+    private fun hasProtectedPausedOrPendingDraft(): Boolean {
+        val state = _uiState.value
+        if (state.studioSession?.isLockedSource == true && state.studioLockedHidden) {
+            return true
+        }
+        if (state.studioSession == null && studioDraftStore.hasPendingManifest()) {
+            return true
+        }
+        return false
     }
 
     private suspend fun startStudioSessionDurable(
@@ -588,7 +693,16 @@ class BestScanViewModel internal constructor(
         sourcePageCount: Int = pages.size,
         canRetake: Boolean = false,
         isLockedSource: Boolean = false
-    ) {
+    ): OperationErrorKind? {
+        if (hasProtectedPausedOrPendingDraft()) {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                if (_uiState.value.studioSession?.sessionDir != sessionDir) {
+                    runCatching { sessionDir.deleteRecursively() }
+                }
+            }
+            return OperationErrorKind.LOCKED_DRAFT_ACTIVE
+        }
+
         val previous = _uiState.value.studioSession
         val newSession = StudioSession(
             sessionId = java.util.UUID.randomUUID().toString(),
@@ -603,27 +717,80 @@ class BestScanViewModel internal constructor(
             sourcePdfPath = sourcePdfPath,
             sourcePageCount = sourcePageCount,
             canRetake = canRetake,
-            isLockedSource = isLockedSource
+            isLockedSource = isLockedSource,
+            draftDurablyPersisted = false,
+            isDraftPersistenceError = false
         )
-        latestDraftSnapshot.set(null)
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val newDraft = newSession.toPersistedDraft()
+        val persisted = kotlinx.coroutines.withContext(Dispatchers.IO) {
             draftPersistMutex.lock()
             try {
-                studioDraftStore.saveManifest(newSession.toPersistedDraft())
-                if (previous != null && previous.sessionDir != sessionDir) {
-                    runCatching { previous.sessionDir.deleteRecursively() }
+                // Re-check inside serialized persistence section so concurrent pause/load cannot be bypassed
+                if (hasProtectedPausedOrPendingDraft()) {
+                    if (previous?.sessionDir != sessionDir) {
+                        runCatching { sessionDir.deleteRecursively() }
+                    }
+                    return@withContext null
                 }
+                val ok = studioDraftStore.saveManifest(newDraft)
+                if (ok) {
+                    latestDraftSnapshot.set(null)
+                    lastCommittedDraft = newDraft
+                    if (previous != null && previous.sessionDir != sessionDir) {
+                        runCatching { previous.sessionDir.deleteRecursively() }
+                    }
+                } else if (previous != null && previous.sessionDir != sessionDir) {
+                    // Never retire previous sessionDir on failed replacement; only clean unused staged dir
+                    runCatching { sessionDir.deleteRecursively() }
+                }
+                ok
             } finally {
                 draftPersistMutex.unlock()
             }
         }
+        if (persisted == null) {
+            return OperationErrorKind.LOCKED_DRAFT_ACTIVE
+        }
+        if (!persisted) {
+            if (previous != null) {
+                // Preserve last known good session & directory untouched and surface persistence error
+                _uiState.update { state ->
+                    val current = state.studioSession ?: previous
+                    state.copy(
+                        studioSession = current.copy(
+                            errorKind = OperationErrorKind.DRAFT_PERSIST_FAILED,
+                            isDraftPersistenceError = true
+                        )
+                    )
+                }
+            } else {
+                // Keep newly staged pages on disk and open Studio with visible Retry banner
+                pendingRetakePageIndex = null
+                _uiState.update {
+                    it.copy(
+                        studioSession = newSession.copy(
+                            draftDurablyPersisted = false,
+                            errorKind = OperationErrorKind.DRAFT_PERSIST_FAILED,
+                            isDraftPersistenceError = true
+                        ),
+                        studioLockedHidden = false
+                    )
+                }
+            }
+            return OperationErrorKind.DRAFT_PERSIST_FAILED
+        }
         pendingRetakePageIndex = null
         _uiState.update {
             it.copy(
-                studioSession = newSession,
+                studioSession = newSession.copy(
+                    draftDurablyPersisted = true,
+                    errorKind = null,
+                    isDraftPersistenceError = false
+                ),
                 studioLockedHidden = false
             )
         }
+        return null
     }
 
     fun updateStudioPage(index: Int, transform: (com.bestscan.app.util.StudioPageState) -> com.bestscan.app.util.StudioPageState) {
@@ -634,7 +801,12 @@ class BestScanViewModel internal constructor(
             if (index !in current.pages.indices) return@update state
             val mutable = current.pages.toMutableList()
             mutable[index] = transform(mutable[index])
-            val next = current.copy(pages = mutable, errorKind = null)
+            val next = current.copy(
+                pages = mutable,
+                errorKind = null,
+                draftDurablyPersisted = false,
+                isDraftPersistenceError = false
+            )
             updatedSession = next
             state.copy(studioSession = next)
         }
@@ -663,7 +835,7 @@ class BestScanViewModel internal constructor(
             }
             if (!signatureBitmap.isRecycled) signatureBitmap.recycle()
             if (sigFile == null) {
-                setStudioError(OperationErrorKind.GENERIC)
+                setStudioError(OperationErrorKind.DRAFT_PERSIST_FAILED, isDraftPersistenceError = true)
                 return@launch
             }
             updateStudioPage(index) { page ->
@@ -678,7 +850,10 @@ class BestScanViewModel internal constructor(
             val current = state.studioSession ?: return@update state
             val clamped = index.coerceIn(0, (current.pages.size - 1).coerceAtLeast(0))
             if (clamped == current.selectedPageIndex) return@update state
-            val next = current.copy(selectedPageIndex = clamped)
+            val next = current.copy(
+                selectedPageIndex = clamped,
+                draftDurablyPersisted = false
+            )
             updatedSession = next
             state.copy(studioSession = next)
         }
@@ -696,7 +871,9 @@ class BestScanViewModel internal constructor(
             val next = current.copy(
                 pages = remaining,
                 selectedPageIndex = nextIndex,
-                errorKind = null
+                errorKind = null,
+                draftDurablyPersisted = false,
+                isDraftPersistenceError = false
             )
             updatedSession = next
             state.copy(studioSession = next)
@@ -711,27 +888,37 @@ class BestScanViewModel internal constructor(
         var updatedSession: StudioSession? = null
         _uiState.update { state ->
             val current = state.studioSession ?: return@update state
-            val next = current.copy(currentTitle = trimmed, errorKind = null)
+            val next = current.copy(
+                currentTitle = trimmed,
+                errorKind = null,
+                draftDurablyPersisted = false,
+                isDraftPersistenceError = false
+            )
             updatedSession = next
             state.copy(studioSession = next)
         }
         updatedSession?.let(::persistStudioSessionAsync)
     }
 
-    fun setStudioError(kind: OperationErrorKind?, retryShareAfterSave: Boolean = false) {
+    fun setStudioError(
+        kind: OperationErrorKind?,
+        retryShareAfterSave: Boolean = false,
+        isDraftPersistenceError: Boolean = false
+    ) {
         _uiState.update { state ->
             val current = state.studioSession ?: return@update state
             state.copy(
                 studioSession = current.copy(
                     errorKind = kind,
-                    pendingRetryShareAfterSave = retryShareAfterSave
+                    pendingRetryShareAfterSave = retryShareAfterSave,
+                    isDraftPersistenceError = if (kind == null) false else isDraftPersistenceError
                 )
             )
         }
     }
 
     fun dismissStudioError() {
-        setStudioError(null, retryShareAfterSave = false)
+        setStudioError(null, retryShareAfterSave = false, isDraftPersistenceError = false)
     }
 
     /**
@@ -776,11 +963,13 @@ class BestScanViewModel internal constructor(
         val current = _uiState.value.studioSession ?: return
         pendingRetakePageIndex = null
         latestDraftSnapshot.set(null)
+        lastCommittedDraft = null
         _uiState.update { it.copy(studioSession = null, studioLockedHidden = false) }
         draftPersistJob = viewModelScope.launch(Dispatchers.IO) {
             draftPersistMutex.lock()
             try {
                 latestDraftSnapshot.set(null)
+                lastCommittedDraft = null
                 studioDraftStore.clearActiveDraft(current.sessionDir)
             } finally {
                 draftPersistMutex.unlock()
@@ -793,6 +982,10 @@ class BestScanViewModel internal constructor(
         onError: (OperationErrorKind) -> Unit
     ) {
         if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        if (hasProtectedPausedOrPendingDraft()) {
+            onError(OperationErrorKind.LOCKED_DRAFT_ACTIVE)
+            return
+        }
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             val sessionDir = studioDraftStore.createSessionDir("doc")
@@ -808,7 +1001,7 @@ class BestScanViewModel internal constructor(
                             sourcePageIndex = idx
                         )
                     }
-                    startStudioSessionDurable(
+                    val startErr = startStudioSessionDurable(
                         sessionDir = sessionDir,
                         pages = pages,
                         initialTitle = doc.name,
@@ -820,6 +1013,9 @@ class BestScanViewModel internal constructor(
                         canRetake = false,
                         isLockedSource = doc.isLocked
                     )
+                    if (startErr == OperationErrorKind.LOCKED_DRAFT_ACTIVE) {
+                        onError(startErr)
+                    }
                 }
                 is OperationResult.Failure -> {
                     runCatching { sessionDir.deleteRecursively() }
@@ -842,7 +1038,7 @@ class BestScanViewModel internal constructor(
         }
         val editingDocId = session.editingExistingDocId
         if (editingDocId != null && rejectIfUnavailable(listOf(editingDocId), onError)) {
-            cancelStudioSession()
+            detachUnavailableStudioSession()
             return
         }
         if (!studioSaveInFlight.compareAndSet(false, true)) {
@@ -852,7 +1048,7 @@ class BestScanViewModel internal constructor(
         _uiState.update { state ->
             state.copy(
                 isStudioSaving = true,
-                studioSession = state.studioSession?.copy(errorKind = null)
+                studioSession = state.studioSession?.copy(errorKind = null, isDraftPersistenceError = false)
             )
         }
         runBusy {
@@ -888,9 +1084,15 @@ class BestScanViewModel internal constructor(
                 when (result) {
                     is OperationResult.Success -> {
                         pendingRetakePageIndex = null
-                        draftPersistJob?.cancel()
                         kotlinx.coroutines.withContext(Dispatchers.IO) {
-                            studioDraftStore.clearActiveDraft(session.sessionDir)
+                            draftPersistMutex.lock()
+                            try {
+                                latestDraftSnapshot.set(null)
+                                lastCommittedDraft = null
+                                studioDraftStore.clearActiveDraft(session.sessionDir)
+                            } finally {
+                                draftPersistMutex.unlock()
+                            }
                         }
                         _uiState.update {
                             it.copy(
@@ -908,7 +1110,7 @@ class BestScanViewModel internal constructor(
                     }
                     is OperationResult.Failure -> {
                         // Keep Studio draft & all user edits intact and surface visible error inside Studio
-                        setStudioError(result.kind, retryShareAfterSave = shareAfterSave)
+                        setStudioError(result.kind, retryShareAfterSave = shareAfterSave, isDraftPersistenceError = false)
                         onError(result.kind)
                     }
                 }
@@ -951,23 +1153,42 @@ class BestScanViewModel internal constructor(
                     val nextSession = activeStudio.copy(
                         pages = updatedPages,
                         selectedPageIndex = targetIdx,
-                        errorKind = null
+                        errorKind = null,
+                        draftDurablyPersisted = true,
+                        isDraftPersistenceError = false
                     )
-                    draftPersistJob?.cancel()
+                    val nextDraft = nextSession.toPersistedDraft()
                     val persisted = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        studioDraftStore.saveManifest(nextSession.toPersistedDraft())
+                        draftPersistMutex.lock()
+                        try {
+                            val ok = studioDraftStore.saveManifest(nextDraft)
+                            if (ok) {
+                                latestDraftSnapshot.set(null)
+                                lastCommittedDraft = nextDraft
+                            }
+                            ok
+                        } finally {
+                            draftPersistMutex.unlock()
+                        }
                     }
                     if (!persisted) {
-                        staged.value.forEach { runCatching { it.delete() } }
-                        setStudioError(OperationErrorKind.LOW_STORAGE)
+                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            staged.value.forEach { runCatching { it.delete() } }
+                        }
+                        setStudioError(OperationErrorKind.DRAFT_PERSIST_FAILED, isDraftPersistenceError = true)
                         return@runBusy
                     }
                     _uiState.update { it.copy(studioSession = nextSession) }
-                    // Delete replaced page image only if no remaining page still references it
+                    // Delete replaced page image only AFTER manifest succeeded and only if unreferenced
                     if (updatedPages.none { it.sourceFile.absolutePath == oldPage.sourceFile.absolutePath }) {
                         kotlinx.coroutines.withContext(Dispatchers.IO) {
-                            runCatching { oldPage.sourceFile.delete() }
-                            oldPage.signatureFilePath?.let { sig -> runCatching { File(sig).delete() } }
+                            draftPersistMutex.lock()
+                            try {
+                                runCatching { oldPage.sourceFile.delete() }
+                                oldPage.signatureFilePath?.let { sig -> runCatching { File(sig).delete() } }
+                            } finally {
+                                draftPersistMutex.unlock()
+                            }
                         }
                     }
                 }
@@ -982,6 +1203,10 @@ class BestScanViewModel internal constructor(
         if ((pendingScanMode == ScanModeRequest.DOCUMENT || pendingScanMode == ScanModeRequest.TIMESTAMP) &&
             pageImageUris.isNotEmpty()
         ) {
+            if (hasProtectedPausedOrPendingDraft()) {
+                onError(OperationErrorKind.LOCKED_DRAFT_ACTIVE)
+                return@runBusy
+            }
             val sessionDir = studioDraftStore.createSessionDir("scan")
             when (val staged = useCases.stageUrisForStudio(pageImageUris, sessionDir)) {
                 is OperationResult.Success -> {
@@ -989,7 +1214,7 @@ class BestScanViewModel internal constructor(
                     val pages = staged.value.map { file ->
                         com.bestscan.app.util.StudioPageState(sourceFile = file, sourcePageIndex = null)
                     }
-                    startStudioSessionDurable(
+                    val startErr = startStudioSessionDurable(
                         sessionDir = sessionDir,
                         pages = pages,
                         initialTitle = newStudioTitle("BestScan"),
@@ -999,6 +1224,9 @@ class BestScanViewModel internal constructor(
                         canRetake = true,
                         isLockedSource = false
                     )
+                    if (startErr == OperationErrorKind.LOCKED_DRAFT_ACTIVE) {
+                        onError(startErr)
+                    }
                     return@runBusy
                 }
                 is OperationResult.Failure -> {

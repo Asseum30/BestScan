@@ -200,6 +200,8 @@ internal fun BestScanAppHost(
         OperationErrorKind.LOW_STORAGE -> s.errorLowStorage
         OperationErrorKind.CRYPTO_UNAVAILABLE -> s.errorCryptoUnavailable
         OperationErrorKind.PROTECTION_RECOVERY_REQUIRED -> s.errorProtectionRecoveryRequired
+        OperationErrorKind.DRAFT_PERSIST_FAILED -> s.errorDraftPersistFailed
+        OperationErrorKind.LOCKED_DRAFT_ACTIVE -> s.errorLockedDraftActive
         OperationErrorKind.GENERIC -> s.errorGeneric
     }
 
@@ -609,7 +611,7 @@ internal fun BestScanAppHost(
             if (docForWordExportId in unavailable) docForWordExportId = null
             if (docForPinSetupId in unavailable) docForPinSetupId = null
             if (state.quickOcrSourceDocId in unavailable) vm.clearQuickOcr()
-            if (studioSession?.editingExistingDocId in unavailable) vm.cancelStudioSession()
+            if (studioSession?.editingExistingDocId in unavailable) vm.detachUnavailableStudioSession()
             if (pendingLockChallenge?.remainingLockedDocs?.any { it.id in unavailable } == true) {
                 pendingLockChallenge = null
             }
@@ -724,7 +726,13 @@ internal fun BestScanAppHost(
             isSaving = state.isStudioSaving,
             errorMessage = authorizedStudioSession.errorKind?.let(::errorMessageFor),
             onDismissError = vm::dismissStudioError,
-            onRetrySave = { executeStudioSave(authorizedStudioSession.pendingRetryShareAfterSave) },
+            onRetrySave = {
+                if (authorizedStudioSession.isDraftPersistenceError) {
+                    vm.retryStudioDraftPersistence()
+                } else {
+                    executeStudioSave(authorizedStudioSession.pendingRetryShareAfterSave)
+                }
+            },
             onUpdatePage = vm::updateStudioPage,
             onApplySignature = vm::applyStudioSignature,
             onSelectPage = vm::selectStudioPage,

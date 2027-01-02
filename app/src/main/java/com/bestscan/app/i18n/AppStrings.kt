@@ -256,7 +256,9 @@ data class AppStrings(
     val studioDiscard: String,
     val studioLockedDraftTitle: String,
     val studioLockedDraftBody: String,
-    val studioResumeDraft: String
+    val studioResumeDraft: String,
+    val errorDraftPersistFailed: String,
+    val errorLockedDraftActive: String
 )
 
 val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.EN }
@@ -450,7 +452,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "تجاهل",
         studioLockedDraftTitle = "مسودة محمية متوقفة مؤقتاً",
         studioLockedDraftBody = "افتح القفل لمتابعة تعديل مستندك المحمي، أو تجاهل المسودة.",
-        studioResumeDraft = "استئناف"
+        studioResumeDraft = "استئناف",
+        errorDraftPersistFailed = "تعذر حفظ تغييرات المسودة. الصفحات الممسوحة محفوظة — حرّر مساحة ثم أعد المحاولة.",
+        errorLockedDraftActive = "توجد مسودة محمية متوقفة مؤقتاً. استأنفها أو تجاهلها قبل بدء مسودة جديدة."
     )
 
     AppLanguage.EN -> AppStrings(
@@ -640,7 +644,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "Discard",
         studioLockedDraftTitle = "Protected draft paused",
         studioLockedDraftBody = "Unlock to resume editing your protected document, or discard the draft.",
-        studioResumeDraft = "Resume"
+        studioResumeDraft = "Resume",
+        errorDraftPersistFailed = "Could not save draft changes. Your staged pages are kept — free storage and tap Retry.",
+        errorLockedDraftActive = "A protected draft is paused. Resume or discard it before starting a new draft."
     )
 
     AppLanguage.FR -> AppStrings(
@@ -830,7 +836,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "Ignorer",
         studioLockedDraftTitle = "Brouillon protégé en pause",
         studioLockedDraftBody = "Déverrouillez pour reprendre l'édition de votre document protégé, ou ignorez le brouillon.",
-        studioResumeDraft = "Reprendre"
+        studioResumeDraft = "Reprendre",
+        errorDraftPersistFailed = "Impossible d'enregistrer les modifications du brouillon. Vos pages sont conservées — libérez de l'espace et réessayez.",
+        errorLockedDraftActive = "Un brouillon protégé est en pause. Reprenez-le ou ignorez-le avant d'en démarrer un nouveau."
     )
 
     AppLanguage.DE -> AppStrings(
@@ -1020,7 +1028,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "Verwerfen",
         studioLockedDraftTitle = "Geschützter Entwurf pausiert",
         studioLockedDraftBody = "Entsperren Sie das geschützte Dokument, um weiterzubearbeiten, oder verwerfen Sie den Entwurf.",
-        studioResumeDraft = "Fortsetzen"
+        studioResumeDraft = "Fortsetzen",
+        errorDraftPersistFailed = "Entwurfsänderungen konnten nicht gespeichert werden. Ihre Seiten bleiben erhalten — bitte Speicher freigeben und erneut versuchen.",
+        errorLockedDraftActive = "Ein geschützter Entwurf ist pausiert. Setzen Sie ihn fort oder verwerfen Sie ihn, bevor Sie einen neuen starten."
     )
 
     AppLanguage.ES -> AppStrings(
@@ -1210,7 +1220,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "Descartar",
         studioLockedDraftTitle = "Borrador protegido en pausa",
         studioLockedDraftBody = "Desbloquea para reanudar la edición de tu documento protegido o descarta el borrador.",
-        studioResumeDraft = "Reanudar"
+        studioResumeDraft = "Reanudar",
+        errorDraftPersistFailed = "No se pudieron guardar los cambios del borrador. Tus páginas siguen a salvo — libera espacio y vuelve a intentarlo.",
+        errorLockedDraftActive = "Hay un borrador protegido en pausa. Reanúdalo o descártalo antes de iniciar uno nuevo."
     )
 
     AppLanguage.TR -> AppStrings(
@@ -1400,6 +1412,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioDiscard = "Vazgeç",
         studioLockedDraftTitle = "Korumalı taslak duraklatıldı",
         studioLockedDraftBody = "Korumalı belgenizi düzenlemeye devam etmek için kilidi açın veya taslağı silin.",
-        studioResumeDraft = "Devam et"
+        studioResumeDraft = "Devam et",
+        errorDraftPersistFailed = "Taslak değişiklikleri kaydedilemedi. Sayfalarınız korundu — depolama alanı açıp Tekrar dene'ye dokunun.",
+        errorLockedDraftActive = "Duraklatılmış korumalı bir taslak var. Yeni bir taslak başlatmadan önce ona devam edin veya silin."
     )
 }

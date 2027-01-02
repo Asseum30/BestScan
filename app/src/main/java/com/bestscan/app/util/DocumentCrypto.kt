@@ -177,7 +177,7 @@ class DocumentCryptoEngine(
                     fos.write(encrypted)
                 }
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                fos.fd.sync()
             }
             if (!isEncrypted(tmp)) throw IOException("Encrypted output verification failed")
             replaceSafelyWithoutDeletingOriginalFirst(tmp, targetFile)

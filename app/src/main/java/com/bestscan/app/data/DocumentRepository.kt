@@ -62,6 +62,9 @@ class DocumentRepository(private val context: Context) {
     val hasCorruptedMetadata: Boolean
         get() = store.isMetadataCorrupted || store.isFoldersCorrupted
 
+    val hasTrustedLibraryMetadata: Boolean
+        get() = !hasCorruptedMetadata && (!hasUnindexedLibraryFiles || store.hasAnyIndexFile())
+
     @Volatile
     var failedMigrationDocIds: Set<String> = emptySet()
         private set
