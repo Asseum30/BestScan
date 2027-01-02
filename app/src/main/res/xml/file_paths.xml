@@ -4,6 +4,6 @@
         name="scanned_documents"
         path="documents/" />
     <cache-path
-        name="shared_cache"
-        path="." />
+        name="shared_tmp"
+        path="share_tmp/" />
 </paths>

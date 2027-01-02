@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
+import kotlinx.coroutines.launch
 
 /**
  * Smart Share Bottom Sheet: Share as PDF, JPG Images (Messenger/Social), Long Image,
@@ -85,6 +86,7 @@ fun SmartShareBottomSheet(
     onSharePdf: () -> Unit,
     onShareImages: () -> Unit,
     onShareLongImage: () -> Unit,
+    onSaveLongImageToGallery: () -> Unit = {},
     onShareWord: () -> Unit,
     onShareExcel: () -> Unit,
     onSaveDownloads: () -> Unit
@@ -128,6 +130,9 @@ fun SmartShareBottomSheet(
                 onDismiss(); onShareExcel()
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+            ShareOptionRow(Icons.Default.ViewDay, Color(0xFF0284C7), s.saveLongImageToGallery) {
+                onDismiss(); onSaveLongImageToGallery()
+            }
             ShareOptionRow(Icons.Default.Download, Color(0xFFF59E0B), s.saveToDownloads) {
                 onDismiss(); onSaveDownloads()
             }
@@ -191,22 +196,62 @@ fun WatermarkDialog(
 
 @Composable
 fun PinDialog(
+    docId: String,
     isSettingNewPin: Boolean,
-    isCurrentlyLocked: Boolean = false,
-    expectedPin: String? = null,
+    storedPinHash: String? = null,
+    documentName: String? = null,
+    sessionEpoch: Long = 1L,
     onDismiss: () -> Unit,
     onSuccess: (String?) -> Unit
 ) {
     val s = LocalAppStrings.current
-    var pinInput by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val tracker = remember(context) { com.bestscan.app.util.PinAttemptTracker(context) }
+
+    val isCurrentlyLocked = !storedPinHash.isNullOrBlank()
+    // For locked documents in manage mode, user MUST verify the current PIN first before changing or removing it.
+    // Keying on sessionEpoch resets verification state immediately whenever the app is backgrounded.
+    var currentPinVerified by remember(docId, storedPinHash, sessionEpoch) { mutableStateOf(!isCurrentlyLocked) }
+    val needsVerificationNow = !isSettingNewPin || !currentPinVerified
+
+    var pinInput by remember(needsVerificationNow, sessionEpoch) { mutableStateOf("") }
+    var errorMsg by remember(needsVerificationNow, sessionEpoch) { mutableStateOf<String?>(null) }
+    var isChecking by remember(sessionEpoch) { mutableStateOf(false) }
+    var cooldownSeconds by remember(docId, sessionEpoch) {
+        mutableStateOf(((tracker.remainingCooldownMillis(docId) + 999L) / 1000L).toInt())
+    }
+
+    androidx.compose.runtime.LaunchedEffect(docId, cooldownSeconds) {
+        if (cooldownSeconds > 0) {
+            kotlinx.coroutines.delay(1_000L)
+            cooldownSeconds = ((tracker.remainingCooldownMillis(docId) + 999L) / 1000L).toInt()
+        }
+    }
+
+    val dialogTitle = when {
+        !isSettingNewPin -> s.pinEnterTitle
+        !currentPinVerified -> s.pinVerifyCurrentTitle
+        else -> s.pinSetTitle
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isChecking) onDismiss() },
         icon = { Icon(Icons.Default.Lock, contentDescription = null) },
-        title = { Text(if (isSettingNewPin) s.pinSetTitle else s.pinEnterTitle) },
+        title = { Text(dialogTitle) },
         text = {
             Column {
+                if (!documentName.isNullOrBlank()) {
+                    Text(
+                        text = documentName,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
                 OutlinedTextField(
                     value = pinInput,
                     onValueChange = {
@@ -216,19 +261,41 @@ fun PinDialog(
                         }
                     },
                     label = { Text(s.pinHint) },
+                    enabled = !isChecking && cooldownSeconds == 0,
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth()
                 )
-                errorMsg?.let {
+
+                if (cooldownSeconds > 0) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = String.format(java.util.Locale.getDefault(), s.pinWaitSeconds, cooldownSeconds),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    errorMsg?.let {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-                if (isSettingNewPin && isCurrentlyLocked) {
+
+                if (isSettingNewPin && currentPinVerified) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = s.pinForgotWarning,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                if (isSettingNewPin && isCurrentlyLocked && currentPinVerified) {
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(
                         onClick = { onSuccess(null) },
+                        enabled = !isChecking,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(s.unlockDoc)
@@ -239,21 +306,64 @@ fun PinDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (isSettingNewPin) {
+                    if (needsVerificationNow) {
+                        val remaining = tracker.remainingCooldownMillis(docId)
+                        if (remaining > 0L) {
+                            cooldownSeconds = ((remaining + 999L) / 1000L).toInt()
+                            return@Button
+                        }
+                        isChecking = true
+                        val candidate = pinInput
+                        val capturedEpoch = sessionEpoch
+                        scope.launch {
+                            val verification = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                com.bestscan.app.util.PinManager.verifyPinDetailed(candidate, storedPinHash)
+                            }
+                            isChecking = false
+                            if (capturedEpoch != sessionEpoch) {
+                                pinInput = ""
+                                return@launch
+                            }
+                            when (verification) {
+                                com.bestscan.app.util.PinVerificationResult.MATCH -> {
+                                    tracker.recordSuccess(docId)
+                                    if (isSettingNewPin) {
+                                        currentPinVerified = true
+                                        pinInput = ""
+                                        errorMsg = null
+                                    } else {
+                                        onSuccess(null)
+                                    }
+                                }
+                                com.bestscan.app.util.PinVerificationResult.MISMATCH -> {
+                                    val delayMs = tracker.recordFailure(docId)
+                                    pinInput = ""
+                                    if (delayMs > 0L) {
+                                        cooldownSeconds = ((delayMs + 999L) / 1000L).toInt()
+                                        errorMsg = null
+                                    } else {
+                                        errorMsg = s.pinWrong
+                                    }
+                                }
+                                com.bestscan.app.util.PinVerificationResult.CRYPTO_UNAVAILABLE -> {
+                                    // Never classify an unavailable crypto provider as an incorrect PIN or increment lockout.
+                                    pinInput = ""
+                                    errorMsg = s.errorCryptoUnavailable
+                                }
+                            }
+                        }
+                    } else {
                         if (pinInput.length >= 4) onSuccess(pinInput)
                         else errorMsg = s.pinHint
-                    } else {
-                        if (pinInput == expectedPin) onSuccess(pinInput)
-                        else errorMsg = s.pinWrong
                     }
                 },
-                enabled = pinInput.length >= 4
+                enabled = pinInput.length >= 4 && !isChecking && cooldownSeconds == 0
             ) {
                 Text(s.ok)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(s.cancel) }
+            TextButton(onClick = onDismiss, enabled = !isChecking) { Text(s.cancel) }
         }
     )
 }
@@ -436,6 +546,7 @@ fun PageEditorDialog(
 fun DocumentPickerDialog(
     title: String,
     documents: List<ScannedDocument>,
+    unavailableDocIds: Set<String> = emptySet(),
     onDismiss: () -> Unit,
     onPicked: (ScannedDocument) -> Unit
 ) {
@@ -449,18 +560,26 @@ fun DocumentPickerDialog(
             } else {
                 LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                     items(documents, key = { it.id }) { doc ->
+                        val isUnavailable = unavailableDocIds.contains(doc.id)
                         ListItem(
                             headlineContent = {
                                 Text(doc.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             supportingContent = {
-                                Text("${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}")
+                                Text(
+                                    text = if (isUnavailable) {
+                                        s.recoveryRequiredBadge
+                                    } else {
+                                        "${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}"
+                                    },
+                                    color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             },
                             leadingContent = {
                                 Icon(
-                                    imageVector = if (doc.isLocked) Icons.Default.Lock else Icons.Default.PictureAsPdf,
+                                    imageVector = if (doc.isLocked || isUnavailable) Icons.Default.Lock else Icons.Default.PictureAsPdf,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
                             },
                             modifier = Modifier.clickable { onPicked(doc) }
@@ -483,8 +602,12 @@ fun QrResultDialog(
 ) {
     val s = LocalAppStrings.current
     val context = LocalContext.current
-    val isUrl = rawValue.startsWith("http://", ignoreCase = true) ||
-        rawValue.startsWith("https://", ignoreCase = true)
+    val isUrl = remember(rawValue) {
+        val trimmed = rawValue.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val scheme = parsed?.scheme?.lowercase()
+        (scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -497,7 +620,8 @@ fun QrResultDialog(
                 if (isUrl) {
                     OutlinedButton(
                         onClick = {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawValue)))
+                            val ok = PdfTools.safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(rawValue.trim())))
+                            if (!ok) Toast.makeText(context, s.errorNoApp, Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -524,3 +648,54 @@ fun QrResultDialog(
         }
     )
 }
+
+@Composable
+fun WordExportModeDialog(
+    onDismiss: () -> Unit,
+    onSelectMode: (com.bestscan.app.util.WordExportMode) -> Unit
+) {
+    val s = LocalAppStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Description, contentDescription = null, tint = Color(0xFF2563EB)) },
+        title = { Text(s.wordModeTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ListItem(
+                    headlineContent = { Text(s.wordModeLayoutTitle, fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text(s.wordModeLayoutDesc, style = MaterialTheme.typography.bodySmall) },
+                    leadingContent = {
+                        Icon(
+                            Icons.Default.Image,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        onSelectMode(com.bestscan.app.util.WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE)
+                    }
+                )
+                HorizontalDivider()
+                ListItem(
+                    headlineContent = { Text(s.wordModeTextOnlyTitle, fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text(s.wordModeTextOnlyDesc, style = MaterialTheme.typography.bodySmall) },
+                    leadingContent = {
+                        Icon(
+                            Icons.Default.Description,
+                            contentDescription = null,
+                            tint = Color(0xFF2563EB)
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        onSelectMode(com.bestscan.app.util.WordExportMode.TEXT_ONLY)
+                    }
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
+        }
+    )
+}
+

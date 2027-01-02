@@ -3,21 +3,33 @@ name: Build BestScan Android APK
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish a GitHub Release with the signed APK (only after confirmation)"
+        required: false
+        default: false
+        type: boolean
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  build:
+  # 1. Pull Request & Push Validation (runs completely WITHOUT signing secrets)
+  validate:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -26,30 +38,152 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Run Unit Tests, Lint, Debug/AndroidTest & Unsigned R8 Release Compilation
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest assembleRelease --no-daemon
 
-      - name: Prepare APK file
-        run: cp app/build/outputs/apk/debug/app-debug.apk BestScan-v2.0.0.apk
+  # 2. Real Android Emulator Instrumentation Tests (Android 14 API 34 + Android 7.0 API 24)
+  instrumentation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api-level: 34
+            arch: x86_64
+            target: default
+          - api-level: 24
+            arch: x86
+            target: default
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Upload APK as Workflow Artifact
-        uses: actions/upload-artifact@v4
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          name: BestScan-APK-v2.0.0
-          path: BestScan-v2.0.0.apk
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
 
-      - name: Publish Direct Download Release
-        uses: softprops/action-gh-release@v2
+      - name: Enable KVM group permissions for Android Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Instrumentation Tests on Android Emulator (API ${{ matrix.api-level }})
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
-          tag_name: v2.0.0
-          name: "BestScan v2.0.0 (Android APK)"
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: ./gradlew connectedDebugAndroidTest --no-daemon && bash scripts/verify_process_death.sh
+
+  # 3. Trusted Signed Release APK Build (ONLY on main push or explicit workflow_dispatch; NEVER on PRs)
+  sign-release:
+    needs: [ validate ]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      apk_name: ${{ steps.meta.outputs.apk_name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Gradle Wrapper JAR
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Decode Permanent PKCS12 Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "ERROR: Missing required signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.p12"
+
+      - name: Build Signed Release APK (R8 + Resource Shrinking)
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release-keystore.p12
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.p12"
+
+      - name: Read versionName from Gradle and verify APK signature
+        id: meta
+        run: |
+          VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          APK_OUT="BestScan-v${VERSION}.apk"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_OUT" >> "$GITHUB_OUTPUT"
+          cp "app/build/outputs/apk/release/app-release.apk" "$APK_OUT"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose "$APK_OUT"
+
+      - name: Upload Signed Release APK Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: BestScan-v${{ steps.meta.outputs.version }}-release-apk
+          path: ${{ steps.meta.outputs.apk_name }}
+
+  # 4. Publish GitHub Release (explicit workflow_dispatch confirmation only)
+  release:
+    needs: [ sign-release, instrumentation ]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Signed Release APK Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: BestScan-v${{ needs.sign-release.outputs.version }}-release-apk
+
+      - name: Publish Direct Download Release (explicit confirmation only)
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: v${{ needs.sign-release.outputs.version }}
+          name: "BestScan v${{ needs.sign-release.outputs.version }} (Signed Release APK)"
           body: |
-            ## BestScan v2.0.0 — Free Android Document Scanner
+            ## BestScan v${{ needs.sign-release.outputs.version }} — Signed Release APK
 
-            **What's New in v2.0.0:**
-            - **6 Languages** (Arabic, English, French, German, Spanish, Turkish) with instant switching & automatic RTL/LTR
-            - **4-Tab Pro UI** (`Home`, `Files`, `Tools`, `Me`) with Dark & Light mode
-            - **Smart Share Sheet:** Share via WhatsApp, Messenger, Bluetooth, Telegram & Email as PDF, JPG Images, Long Image, Word (`.docx`), Excel (`.csv`), or Save to Downloads/Gallery
-            - **20+ Offline Tools:** Import Images/PDFs, Folders & Tags, Add Pages, Reorder/Extract PDF Pages, Custom Watermark, E-Signature, Merge PDFs, Collage, Timestamp Scan, PIN Lock, Print, and QR/Barcode Scanner
-          files: BestScan-v2.0.0.apk
+            > **Important Upgrade Notice / تنبيه مهم قبل التحديث:**
+            > If you previously installed `v1.0.0` or `v2.0.0` (which were signed with ephemeral debug keys), Android will require a **one-time uninstall and clean reinstall** to switch to the permanent release signing key.
+            > **Please export/back up all your scanned documents first** (Share PDF / Save to Downloads) before uninstalling `v1.0.0` or `v2.0.0`. All future updates after this release will install smoothly in place without uninstalling.
+            >
+            > **تنبيه لمستخدمي الإصدارين `v1.0.0` و `v2.0.0`:** لأن الإصدارين السابقين كانا موقّعين بمفاتيح تطوير مؤقتة، يتطلب التحديث لهذا الإصدار الموقّع رسمياً **حذف النسخة القديمة وتثبيت هذه النسخة لمرة واحدة فقط**. **يُرجى تصدير/حفظ جميع مستنداتك المهمة أولاً** (مشاركة PDF أو حفظ في التنزيلات) قبل حذف `v1.0.0` أو `v2.0.0`؛ وبعد ذلك ستُثبّت جميع التحديثات المستقبلية فوقها مباشرة بدون حذف.
+          files: ${{ needs.sign-release.outputs.apk_name }}
           make_latest: true

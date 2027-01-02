@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Language
@@ -30,29 +31,41 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.AppLanguagePreference
 import com.bestscan.app.i18n.AppThemeMode
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MeTab(
     documents: List<ScannedDocument>,
     currentLanguage: AppLanguage,
+    languagePreference: AppLanguagePreference = AppLanguagePreference.Manual(currentLanguage),
     currentTheme: AppThemeMode,
-    onSelectLanguage: (AppLanguage) -> Unit,
+    onSelectLanguagePreference: (AppLanguagePreference) -> Unit,
     onSelectTheme: (AppThemeMode) -> Unit,
     onPrintQuick: () -> Unit
 ) {
     val s = LocalAppStrings.current
+    val context = LocalContext.current
+    val appVersion = remember(context) {
+        runCatching {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "2.1.0"
+    }
     val totalPages = documents.sumOf { it.pageCount }
     val totalBytes = documents.sumOf { it.fileSizeBytes }
 
@@ -122,7 +135,7 @@ fun MeTab(
             }
         }
 
-        // 6-Language Selector
+        // Automatic + 6-Language Selector
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -132,17 +145,41 @@ fun MeTab(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Language, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text(s.languageSetting, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Column {
+                            Text(s.languageSetting, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = String.format(Locale.getDefault(), s.languageAutoCurrentFormat, currentLanguage.nativeName),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val isAutoSelected = languagePreference is AppLanguagePreference.System
+                        FilterChip(
+                            selected = isAutoSelected,
+                            onClick = { onSelectLanguagePreference(AppLanguagePreference.System) },
+                            leadingIcon = if (isAutoSelected) {
+                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            } else {
+                                null
+                            },
+                            label = { Text(s.languageAuto, fontWeight = FontWeight.Medium) }
+                        )
                         AppLanguage.entries.forEach { lang ->
+                            val isSelected = languagePreference == AppLanguagePreference.Manual(lang)
                             FilterChip(
-                                selected = currentLanguage == lang,
-                                onClick = { onSelectLanguage(lang) },
+                                selected = isSelected,
+                                onClick = { onSelectLanguagePreference(AppLanguagePreference.Manual(lang)) },
+                                leadingIcon = if (isSelected) {
+                                    { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                } else {
+                                    null
+                                },
                                 label = { Text(lang.nativeName, fontWeight = FontWeight.Medium) }
                             )
                         }
@@ -214,7 +251,7 @@ fun MeTab(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("${s.aboutTitle} v2.0.0", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text("${s.aboutTitle} v$appVersion", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(

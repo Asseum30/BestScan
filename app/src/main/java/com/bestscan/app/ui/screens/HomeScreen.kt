@@ -1,7 +1,5 @@
 package com.bestscan.app.ui.screens
 
-import android.graphics.BitmapFactory
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,15 +19,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
@@ -37,7 +36,10 @@ import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,24 +56,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.AppLanguagePreference
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
-import java.io.File
 
 @Composable
 fun HomeTab(
     documents: List<ScannedDocument>,
+    unavailableDocIds: Set<String> = emptySet(),
     currentLanguage: AppLanguage,
-    onCycleLanguage: () -> Unit,
+    languagePreference: AppLanguagePreference = AppLanguagePreference.System,
+    onSelectLanguagePreference: (AppLanguagePreference) -> Unit,
     onSmartScan: () -> Unit,
     onOpenToolsTab: () -> Unit,
     onOpenFilesTab: () -> Unit,
@@ -86,6 +88,7 @@ fun HomeTab(
 ) {
     val s = LocalAppStrings.current
     var searchQuery by remember { mutableStateOf("") }
+    var showLanguageMenu by remember { mutableStateOf(false) }
 
     val filtered = remember(documents, searchQuery) {
         if (searchQuery.isBlank()) documents
@@ -101,7 +104,7 @@ fun HomeTab(
             .background(MaterialTheme.colorScheme.background),
         contentPadding = PaddingValues(bottom = 96.dp)
     ) {
-        // Top Search Bar + Quick Language Switcher
+        // Top Search Bar + Language Picker Dropdown
         item {
             Row(
                 modifier = Modifier
@@ -127,27 +130,100 @@ fun HomeTab(
                     modifier = Modifier.weight(1f)
                 )
 
-                Surface(
-                    onClick = onCycleLanguage,
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                Box {
+                    Surface(
+                        onClick = { showLanguageMenu = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
-                        Icon(
-                            Icons.Default.Language,
-                            contentDescription = s.languageSetting,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Language,
+                                contentDescription = s.languageSetting,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = currentLanguage.code.uppercase(),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Icon(
+                                Icons.Default.ArrowDropDown,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showLanguageMenu,
+                        onDismissRequest = { showLanguageMenu = false }
+                    ) {
+                        val isAutoSelected = languagePreference == AppLanguagePreference.System
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = s.languageAuto,
+                                        fontWeight = if (isAutoSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                    if (isAutoSelected) {
+                                        Text(
+                                            text = currentLanguage.nativeName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            },
+                            trailingIcon = if (isAutoSelected) {
+                                {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                showLanguageMenu = false
+                                onSelectLanguagePreference(AppLanguagePreference.System)
+                            }
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = currentLanguage.code.uppercase(),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
+                        HorizontalDivider()
+                        AppLanguage.entries.forEach { lang ->
+                            val isSelected = languagePreference == AppLanguagePreference.Manual(lang)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = lang.nativeName,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    showLanguageMenu = false
+                                    onSelectLanguagePreference(AppLanguagePreference.Manual(lang))
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -241,7 +317,12 @@ fun HomeTab(
                     fontWeight = FontWeight.Bold
                 )
                 TextButton(onClick = onOpenFilesTab) {
-                    Text("${s.viewAll} ›")
+                    Text(s.viewAll)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
@@ -285,6 +366,7 @@ fun HomeTab(
             itemsIndexed(filtered.take(15), key = { _, doc -> doc.id }) { index, doc ->
                 RecentDocCard(
                     document = doc,
+                    isUnavailable = unavailableDocIds.contains(doc.id),
                     showQuickActions = index == 0,
                     onClick = { onOpenDocument(doc) },
                     onShare = { onShareDocument(doc) },
@@ -333,19 +415,13 @@ private fun HomeShortcutItem(
 @Composable
 private fun RecentDocCard(
     document: ScannedDocument,
+    isUnavailable: Boolean,
     showQuickActions: Boolean,
     onClick: () -> Unit,
     onShare: () -> Unit,
     onToWord: () -> Unit
 ) {
     val s = LocalAppStrings.current
-    val thumbBitmap = remember(document.thumbnailPath, document.isLocked) {
-        if (document.isLocked) null
-        else document.thumbnailPath?.let { path ->
-            val file = File(path)
-            if (file.exists()) BitmapFactory.decodeFile(path) else null
-        }
-    }
 
     Card(
         modifier = Modifier
@@ -364,26 +440,11 @@ private fun RecentDocCard(
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center
                 ) {
-                    when {
-                        document.isLocked -> Icon(
-                            Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                        thumbBitmap != null -> Image(
-                            bitmap = thumbBitmap.asImageBitmap(),
-                            contentDescription = document.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        else -> Icon(
-                            Icons.Default.Description,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
+                    com.bestscan.app.ui.components.AsyncDocumentThumbnail(
+                        thumbnailPath = document.thumbnailPath,
+                        isLocked = document.isLocked || isUnavailable,
+                        contentDescription = document.name
+                    )
                 }
 
                 Spacer(modifier = Modifier.width(12.dp))
@@ -398,11 +459,15 @@ private fun RecentDocCard(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "${PdfTools.formatDate(document.createdAt)}  •  ${document.pageCount} ${s.pagesLabel}",
+                        text = if (isUnavailable) {
+                            s.recoveryRequiredBadge
+                        } else {
+                            "${PdfTools.formatDate(document.createdAt)}  •  ${document.pageCount} ${s.pagesLabel}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (document.tags.isNotEmpty()) {
+                    if (!isUnavailable && document.tags.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = document.tags.joinToString("  ") { "#$it" },
