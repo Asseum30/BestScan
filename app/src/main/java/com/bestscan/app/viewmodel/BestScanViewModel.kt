@@ -161,7 +161,21 @@ class BestScanViewModel(
             DocumentCrypto.wipeDecryptedCache(getApplication(), maxAgeMillis = 0L)
             PdfTools.cleanupShareCache(getApplication())
         }
-        refreshLibrary()
+        viewModelScope.launch {
+            val docs = repository.loadDocuments()
+            val folders = repository.loadFolders()
+            repository.cleanupOrphanedFilesIfIdle()
+            _uiState.update {
+                it.copy(
+                    documents = docs,
+                    folders = folders,
+                    libraryLoaded = true,
+                    metadataCorrupted = repository.hasCorruptedMetadata,
+                    failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
+                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
+                )
+            }
+        }
     }
 
     fun refreshLibrary() {

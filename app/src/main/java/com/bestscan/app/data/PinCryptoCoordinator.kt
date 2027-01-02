@@ -153,13 +153,39 @@ class PinCryptoCoordinator(
     }
 
     /**
+     * Identifies documents whose on-disk file protection disagrees with metadata (e.g., an encrypted
+     * file whose metadata says unlocked, or a document with an unresolved PIN transaction journal).
+     * Callers must fail closed and refuse unauthenticated access to any returned document ID.
+     */
+    fun inconsistentProtectionDocIds(documents: List<ScannedDocument>): Set<String> {
+        val pendingJournalIds = listJournalFiles().mapNotNull { file ->
+            file.name.removePrefix("pin_tx_").removeSuffix(".json").takeIf { it.isNotEmpty() }
+        }.toSet()
+        val mismatched = documents.filter { doc ->
+            val pdfFile = File(doc.pdfPath)
+            val encryptedOnDisk = pdfFile.exists() && crypto.isEncrypted(pdfFile)
+            (!doc.isLocked && encryptedOnDisk) || pendingJournalIds.contains(doc.id)
+        }.map { it.id }
+        return (mismatched + pendingJournalIds).toSet()
+    }
+
+    /**
      * Reconciles any interrupted PIN lock/unlock transaction left behind by a sudden app crash,
-     * process kill, or previously failed rollback. Never removes a journal until reconciliation
-     * is verified complete.
+     * process kill, or previously failed rollback. Never removes a journal until BOTH file state
+     * AND backup synchronization are verified complete.
      */
     suspend fun reconcileInterruptedTransactions(): ReconciliationReport {
         val journals = listJournalFiles()
-        if (journals.isEmpty()) return ReconciliationReport()
+        if (journals.isEmpty()) {
+            if (store.isBackupSyncPending) {
+                store.syncBackupToPrimary()
+            }
+            return ReconciliationReport(
+                recoveredCount = 0,
+                failedCount = if (store.isBackupSyncPending) 1 else 0,
+                pendingCount = if (store.isBackupSyncPending) 1 else 0
+            )
+        }
 
         val initialDocsResult = store.readDocuments()
         if (initialDocsResult !is StorageReadResult.Success) {
@@ -184,11 +210,13 @@ class PinCryptoCoordinator(
                         ?: return@withDocumentLock false
                     val currentDoc = freshDocs.find { it.id == docId }
                     val committed = currentDoc != null && currentDoc.isLocked == targetLocked
-                    val ok = if (committed) {
+                    val filesOk = if (committed) {
                         restoreFileStates(pdfFile, thumbFile, expectPdfEncrypted = targetLocked, expectThumbEncrypted = targetLocked)
                     } else {
                         restoreFileStates(pdfFile, thumbFile, expectPdfEncrypted = prevPdfEnc, expectThumbEncrypted = prevThumbEnc)
                     }
+                    val backupOk = if (filesOk) store.syncBackupToPrimary() else false
+                    val ok = filesOk && backupOk
                     if (ok) {
                         runCatching { journalFile.delete() }
                     }
@@ -200,7 +228,7 @@ class PinCryptoCoordinator(
         return ReconciliationReport(
             recoveredCount = recoveredCount,
             failedCount = failedCount,
-            pendingCount = pendingRecoveryCount()
+            pendingCount = pendingRecoveryCount() + if (store.isBackupSyncPending) 1 else 0
         )
     }
 
@@ -272,6 +300,16 @@ class PinCryptoCoordinator(
                 errorKind = PinUpdateErrorKind.DOCUMENT_NOT_FOUND
             )
 
+        // Fail closed if an unresolved transaction journal already exists for this document
+        val existingJournal = journalDir?.let { File(it, "pin_tx_$id.json") }
+        if (existingJournal != null && existingJournal.isFile) {
+            return@withDocumentLock PinUpdateResult.Failure(
+                documents = currentDocs,
+                errorKind = PinUpdateErrorKind.STORAGE_WRITE_FAILED,
+                rollbackVerified = false
+            )
+        }
+
         val hashed = try {
             rawPin?.takeIf { it.isNotBlank() }?.let { PinManager.hashPin(it) }
         } catch (ce: CancellationException) {
@@ -287,6 +325,14 @@ class PinCryptoCoordinator(
         val thumbFile = target.thumbnailPath?.let { File(it) }
         val wasPdfEncrypted = crypto.isEncrypted(pdfFile)
         val wasThumbEncrypted = thumbFile != null && thumbFile.exists() && crypto.isEncrypted(thumbFile)
+        // Fail closed if metadata claims document is unlocked while the file on disk is encrypted
+        if (!target.isLocked && wasPdfEncrypted) {
+            return@withDocumentLock PinUpdateResult.Failure(
+                documents = currentDocs,
+                errorKind = PinUpdateErrorKind.CRYPTO_FAILED,
+                rollbackVerified = false
+            )
+        }
         val targetLocked = hashed != null
 
         // When journaling is configured (journalDir != null), write and sync the journal atomically
@@ -335,7 +381,9 @@ class PinCryptoCoordinator(
         }
 
         val mutateResult = try {
-            store.mutateDocuments { list ->
+            // Synchronize BOTH primary metadata.json and metadata.json.bak atomically so backup
+            // recovery always agrees with committed file protection across setup, change, and removal.
+            store.mutateDocuments(syncBackup = true) { list ->
                 list.map { doc ->
                     if (doc.id == id) {
                         doc.copy(pinHash = hashed, fileSizeBytes = pdfFile.length())
@@ -356,7 +404,10 @@ class PinCryptoCoordinator(
 
         return@withDocumentLock when (mutateResult) {
             is StorageReadResult.Success -> {
-                journalFile?.let { runCatching { it.delete() } }
+                // Only remove the transaction journal once BOTH primary and backup are durably synced
+                if (!mutateResult.backupSyncPending) {
+                    journalFile?.let { runCatching { it.delete() } }
+                }
                 PinUpdateResult.Success(mutateResult.data, pinRemoved = !targetLocked)
             }
             is StorageReadResult.Corrupted -> {
