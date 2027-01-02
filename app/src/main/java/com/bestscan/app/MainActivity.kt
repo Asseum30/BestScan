@@ -85,6 +85,7 @@ import com.bestscan.app.ui.screens.ToolsTab
 import com.bestscan.app.ui.screens.WatermarkDialog
 import com.bestscan.app.ui.theme.BestScanTheme
 import com.bestscan.app.util.ClipboardHelper
+import com.bestscan.app.util.DocumentActionDecision
 import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.PendingLockChallenge
@@ -125,7 +126,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun BestScanAppHost(
+internal fun BestScanAppHost(
     activity: ComponentActivity,
     vm: BestScanViewModel
 ) {
@@ -178,6 +179,7 @@ private fun BestScanAppHost(
             OperationErrorKind.METADATA_CORRUPTED -> s.errorMetadataCorrupted
             OperationErrorKind.LOW_STORAGE -> s.errorLowStorage
             OperationErrorKind.CRYPTO_UNAVAILABLE -> s.errorCryptoUnavailable
+            OperationErrorKind.PROTECTION_RECOVERY_REQUIRED -> s.errorProtectionRecoveryRequired
             OperationErrorKind.GENERIC -> s.errorGeneric
         }
         scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -198,9 +200,36 @@ private fun BestScanAppHost(
         }
     }
 
+    LaunchedEffect(state.missingIndexRecoveryRequired) {
+        if (state.missingIndexRecoveryRequired) {
+            snackbarHostState.showSnackbar(
+                message = s.errorMissingIndexRecovery,
+                duration = SnackbarDuration.Long
+            )
+        }
+    }
+
+    // Surface inconsistent lock/encryption protection state with a Retry recovery action
+    LaunchedEffect(state.inconsistentProtectionDocIds) {
+        if (state.inconsistentProtectionDocIds.isNotEmpty()) {
+            val res = snackbarHostState.showSnackbar(
+                message = s.errorProtectionRecoveryRequired,
+                actionLabel = s.retry,
+                duration = SnackbarDuration.Long
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                vm.retryEncryptionMigration { allRecovered ->
+                    if (allRecovered) {
+                        scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
+                    }
+                }
+            }
+        }
+    }
+
     // Surface legacy encryption migration failures or pending PIN transaction recovery with a Retry action
     LaunchedEffect(state.pendingSecurityRecoveryCount) {
-        if (state.pendingSecurityRecoveryCount > 0) {
+        if (state.pendingSecurityRecoveryCount > 0 && state.inconsistentProtectionDocIds.isEmpty()) {
             val res = snackbarHostState.showSnackbar(
                 message = String.format(
                     Locale.getDefault(),
@@ -225,15 +254,20 @@ private fun BestScanAppHost(
         onDismissed: () -> Unit = {},
         onAuthorized: () -> Unit
     ) {
-        val locked = LockPolicy.lockedDocumentsIn(targetDocs)
-        if (locked.isEmpty()) {
-            onAuthorized()
-        } else {
-            pendingLockChallenge = PendingLockChallenge(
-                remainingLockedDocs = locked,
-                onDismissed = onDismissed,
-                onAllUnlocked = onAuthorized
-            )
+        when (val decision = LockPolicy.evaluateAction(targetDocs, state.inconsistentProtectionDocIds)) {
+            is DocumentActionDecision.BlockedForRecovery -> {
+                vm.invalidateUnavailableGrants(decision.blockedDocs.map { it.id })
+                onDismissed()
+                showError(OperationErrorKind.PROTECTION_RECOVERY_REQUIRED)
+            }
+            is DocumentActionDecision.RequirePin -> {
+                pendingLockChallenge = PendingLockChallenge(
+                    remainingLockedDocs = decision.lockedDocs,
+                    onDismissed = onDismissed,
+                    onAllUnlocked = onAuthorized
+                )
+            }
+            DocumentActionDecision.Allow -> onAuthorized()
         }
     }
 
@@ -305,7 +339,7 @@ private fun BestScanAppHost(
         vm.pendingStorageAction = null
         vm.pendingStorageDocId = null
         if (granted && action != null && doc != null) {
-            if (LockPolicy.isAuthorizedInSession(doc, state.sessionUnlockedDocIds)) {
+            if (LockPolicy.isAuthorizedInSession(doc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) {
                 executeStorageExport(action, doc)
             } else {
                 requireUnlocked(doc) { executeStorageExport(action, it) }
@@ -437,6 +471,11 @@ private fun BestScanAppHost(
     }
 
     fun executeToolOnDocument(action: ToolAction, doc: ScannedDocument) {
+        if (LockPolicy.isUnavailableForRecovery(doc, state.inconsistentProtectionDocIds)) {
+            vm.invalidateUnavailableGrants(listOf(doc.id))
+            showError(OperationErrorKind.PROTECTION_RECOVERY_REQUIRED)
+            return
+        }
         if (action == ToolAction.LOCK_DOC) {
             docForPinSetupId = doc.id
             return
@@ -504,6 +543,32 @@ private fun BestScanAppHost(
     val pageEditorDoc = vm.findDocumentById(docForPageEditorId)
     val ocrSourceDoc = vm.findDocumentById(state.quickOcrSourceDocId)
 
+    // Immediately close any open/restored dialog or viewer whose target has an inconsistent lock state
+    LaunchedEffect(
+        state.inconsistentProtectionDocIds,
+        state.activeDocumentId,
+        shareSheetDocId,
+        docForWatermarkId,
+        docForSignatureId,
+        docForPageEditorId,
+        docForPinSetupId,
+        state.quickOcrSourceDocId
+    ) {
+        val unavailable = state.inconsistentProtectionDocIds
+        if (unavailable.isNotEmpty()) {
+            if (state.activeDocumentId in unavailable) vm.openActiveDocument(null)
+            if (shareSheetDocId in unavailable) shareSheetDocId = null
+            if (docForWatermarkId in unavailable) docForWatermarkId = null
+            if (docForSignatureId in unavailable) docForSignatureId = null
+            if (docForPageEditorId in unavailable) docForPageEditorId = null
+            if (docForPinSetupId in unavailable) docForPinSetupId = null
+            if (state.quickOcrSourceDocId in unavailable) vm.clearQuickOcr()
+            if (pendingLockChallenge?.remainingLockedDocs?.any { it.id in unavailable } == true) {
+                pendingLockChallenge = null
+            }
+        }
+    }
+
     val unauthorizedRestoredDocs = remember(
         activeDoc,
         shareDoc,
@@ -511,11 +576,13 @@ private fun BestScanAppHost(
         signatureDoc,
         pageEditorDoc,
         ocrSourceDoc,
-        state.sessionUnlockedDocIds
+        state.sessionUnlockedDocIds,
+        state.inconsistentProtectionDocIds
     ) {
         LockPolicy.unauthorizedLockedDocs(
             candidates = listOf(activeDoc, shareDoc, watermarkDoc, signatureDoc, pageEditorDoc, ocrSourceDoc),
-            sessionUnlockedDocIds = state.sessionUnlockedDocIds
+            sessionUnlockedDocIds = state.sessionUnlockedDocIds,
+            unavailableDocIds = state.inconsistentProtectionDocIds
         )
     }
 
@@ -537,14 +604,16 @@ private fun BestScanAppHost(
         }
     }
 
-    val authorizedActiveDoc = activeDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }
+    val authorizedActiveDoc = activeDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }
 
     // Protect locked-document screens, PIN entry, and Recent Apps previews with FLAG_SECURE
     val protectScreenContent = (authorizedActiveDoc?.isLocked == true) ||
-        (shareDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(shareDoc, state.sessionUnlockedDocIds)) ||
-        (watermarkDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(watermarkDoc, state.sessionUnlockedDocIds)) ||
-        (signatureDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(signatureDoc, state.sessionUnlockedDocIds)) ||
-        (pageEditorDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(pageEditorDoc, state.sessionUnlockedDocIds)) ||
+        (shareDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(shareDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
+        (watermarkDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(watermarkDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
+        (signatureDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(signatureDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
+        (pageEditorDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(pageEditorDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (ocrSourceDoc?.isLocked == true && state.quickOcrResult != null) ||
         pendingLockChallenge != null ||
         docForPinSetupId != null
@@ -677,6 +746,7 @@ private fun BestScanAppHost(
                     when (state.selectedTab) {
                         0 -> HomeTab(
                             documents = state.documents,
+                            unavailableDocIds = state.inconsistentProtectionDocIds,
                             currentLanguage = state.language,
                             onCycleLanguage = vm::cycleLanguage,
                             onSmartScan = { launchDocumentScanner(ScanModeRequest.DOCUMENT) },
@@ -697,6 +767,7 @@ private fun BestScanAppHost(
                         1 -> FilesTab(
                             documents = state.documents,
                             folders = state.folders,
+                            unavailableDocIds = state.inconsistentProtectionDocIds,
                             onImportFiles = { handleToolAction(ToolAction.IMPORT_FILES) },
                             onImportImages = { handleToolAction(ToolAction.IMPORT_IMAGES) },
                             onCreateFolder = vm::createFolder,
@@ -743,7 +814,9 @@ private fun BestScanAppHost(
         }
     }
 
-    shareDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
+    shareDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }?.let { doc ->
         SmartShareBottomSheet(
             document = doc,
             onDismiss = { shareSheetDocId = null },
@@ -798,6 +871,7 @@ private fun BestScanAppHost(
             DocumentPickerDialog(
                 title = s.selectDocument,
                 documents = state.documents,
+                unavailableDocIds = state.inconsistentProtectionDocIds,
                 onDismiss = { pendingToolName = null },
                 onPicked = { picked ->
                     pendingToolName = null
@@ -807,7 +881,9 @@ private fun BestScanAppHost(
         }
     }
 
-    watermarkDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
+    watermarkDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }?.let { doc ->
         WatermarkDialog(
             onDismiss = { docForWatermarkId = null },
             onApply = { wm ->
@@ -822,7 +898,9 @@ private fun BestScanAppHost(
         )
     }
 
-    signatureDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
+    signatureDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }?.let { doc ->
         SignatureDialog(
             onDismiss = { docForSignatureId = null },
             onSignatureConfirmed = { bmp ->
@@ -838,7 +916,9 @@ private fun BestScanAppHost(
         )
     }
 
-    pageEditorDoc?.takeIf { LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds) }?.let { doc ->
+    pageEditorDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }?.let { doc ->
         PageEditorDialog(
             pageCount = doc.pageCount.coerceAtLeast(1),
             onDismiss = { docForPageEditorId = null },
@@ -865,33 +945,42 @@ private fun BestScanAppHost(
         )
     }
 
-    vm.findDocumentById(docForPinSetupId)?.let { doc ->
-        PinDialog(
-            docId = doc.id,
-            isSettingNewPin = true,
-            storedPinHash = doc.pinHash,
-            documentName = doc.name,
-            sessionEpoch = state.sessionEpoch,
-            onDismiss = { docForPinSetupId = null },
-            onSuccess = { newPin ->
-                docForPinSetupId = null
-                vm.updatePin(
-                    id = doc.id,
-                    rawPin = newPin,
-                    onDone = { removed ->
-                        scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
-                    },
-                    onError = ::showError
-                )
-            }
-        )
-    }
+    vm.findDocumentById(docForPinSetupId)
+        ?.takeIf { !LockPolicy.isUnavailableForRecovery(it, state.inconsistentProtectionDocIds) }
+        ?.let { doc ->
+            PinDialog(
+                docId = doc.id,
+                isSettingNewPin = true,
+                storedPinHash = doc.pinHash,
+                documentName = doc.name,
+                sessionEpoch = state.sessionEpoch,
+                onDismiss = { docForPinSetupId = null },
+                onSuccess = { newPin ->
+                    docForPinSetupId = null
+                    vm.updatePin(
+                        id = doc.id,
+                        rawPin = newPin,
+                        onDone = { removed ->
+                            scope.launch { snackbarHostState.showSnackbar(if (removed) s.pinRemoved else s.savedSuccess) }
+                        },
+                        onError = ::showError
+                    )
+                }
+            )
+        }
 
     val ocrText = state.quickOcrResult
     val canDisplayQuickOcr = ocrText != null && (
         state.quickOcrSourceDocId == null ||
-            (state.libraryLoaded && LockPolicy.isAuthorizedInSession(ocrSourceDoc, state.sessionUnlockedDocIds))
-    )
+            (
+                state.libraryLoaded &&
+                    LockPolicy.isAuthorizedInSession(
+                        ocrSourceDoc,
+                        state.sessionUnlockedDocIds,
+                        state.inconsistentProtectionDocIds
+                    )
+                )
+        )
     if (canDisplayQuickOcr) {
         val text = ocrText!!
         AlertDialog(

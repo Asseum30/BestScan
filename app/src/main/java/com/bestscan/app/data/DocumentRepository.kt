@@ -74,6 +74,10 @@ class DocumentRepository(private val context: Context) {
     var inconsistentProtectionDocIds: Set<String> = emptySet()
         private set
 
+    @Volatile
+    var hasUnindexedLibraryFiles: Boolean = false
+        private set
+
     // Package-internal hook strictly for deterministic concurrency regression tests (null in production).
     @Volatile
     internal var onOutputCreatedForTest: (suspend (File) -> Unit)? = null
@@ -89,6 +93,17 @@ class DocumentRepository(private val context: Context) {
 
     private fun isNonEmptyFile(file: File?): Boolean =
         file != null && file.isFile && file.length() > 0L
+
+    private fun hasUnindexedDiskFiles(): Boolean {
+        val files = docsDir.listFiles() ?: return false
+        return files.any { file ->
+            if (!file.isFile || inFlightOutputPaths.contains(file.absolutePath)) return@any false
+            val name = file.name.lowercase(Locale.US)
+            name.endsWith(".pdf") ||
+                (name.startsWith("thumb_") && name.endsWith(".jpg")) ||
+                (name.startsWith("pin_tx_") && name.endsWith(".json"))
+        }
+    }
 
     private suspend fun <T> withInFlightOutputs(vararg files: File, block: suspend () -> T): T {
         val paths = files.map { it.absolutePath }
@@ -127,39 +142,32 @@ class DocumentRepository(private val context: Context) {
     }
 
     /**
-     * Safe orphan garbage collection intended ONLY for idle startup (before writers start).
-     * Never runs while any writer is active, never touches in-flight outputs, and never runs
-     * when metadata is corrupted, backup sync is pending, or PIN recovery journals exist.
+     * Intentionally non-destructive no-op retained for startup/test compatibility.
+     * Blind directory-wide orphan deletion is disabled because losing user files when both
+     * metadata indexes are absent is unacceptable; only files positively retired by a
+     * verified `syncBackup = true` mutation or explicit deletion are ever removed.
      */
     suspend fun cleanupOrphanedFilesIfIdle() = withContext(Dispatchers.IO) {
-        gcMutex.withLock {
-            if (activeWriterCount.get() > 0) return@withLock
-            if (hasCorruptedMetadata || pendingPinRecoveryCount > 0 || store.isBackupSyncPending) return@withLock
-            val referenced = store.referencedFilePaths() ?: return@withLock
-            val journalRefs = pinCrypto.journalReferencedPaths()
-            val protectedPaths = referenced + journalRefs + inFlightOutputPaths.toSet()
-            docsDir.listFiles()?.forEach { file ->
-                if (!file.isFile) return@forEach
-                val name = file.name
-                val isManagedArtifact =
-                    (name.startsWith("BestScan_Updated_") && name.endsWith(".pdf")) ||
-                        (name.startsWith("BestScan_Pages_") && name.endsWith(".pdf")) ||
-                        (name.startsWith("thumb_") && name.endsWith(".jpg"))
-                if (isManagedArtifact && !protectedPaths.contains(file.absolutePath)) {
-                    runCatching { file.delete() }
-                }
-            }
-        }
+        // Refresh missing-index state without deleting any files on disk.
+        hasUnindexedLibraryFiles = !store.hasAnyIndexFile() && hasUnindexedDiskFiles()
     }
 
     /**
      * Non-destructive library load: reconciles interrupted PIN transactions, migrates any
-     * legacy plaintext locked documents, and returns authoritative metadata without ever
-     * deleting in-progress or unindexed files from disk.
+     * legacy plaintext locked documents, detects unindexed library files when both indexes
+     * are missing, and returns authoritative metadata without ever deleting files from disk.
      */
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
         val reconciliation = pinCrypto.reconcileInterruptedTransactions()
         pendingPinRecoveryCount = reconciliation.pendingCount
+        if (!store.hasAnyIndexFile() && hasUnindexedDiskFiles()) {
+            // Existing document files lack a trusted index: preserve them untouched, never
+            // assume their lock state or expose them, and surface a recovery-required state.
+            hasUnindexedLibraryFiles = true
+            inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(emptyList())
+            return@withContext emptyList()
+        }
+        hasUnindexedLibraryFiles = false
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
@@ -172,13 +180,22 @@ class DocumentRepository(private val context: Context) {
                 latest
             }
             is StorageReadResult.Corrupted,
-            is StorageReadResult.WriteFailed -> emptyList()
+            is StorageReadResult.WriteFailed -> {
+                inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(emptyList())
+                emptyList()
+            }
         }
     }
 
     suspend fun retryLegacyEncryptionMigration(): LegacyMigrationReport = withContext(Dispatchers.IO) {
         val reconciliation = pinCrypto.reconcileInterruptedTransactions()
         pendingPinRecoveryCount = reconciliation.pendingCount
+        if (!store.hasAnyIndexFile() && hasUnindexedDiskFiles()) {
+            hasUnindexedLibraryFiles = true
+            inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(emptyList())
+            return@withContext LegacyMigrationReport(failedDocIds = failedMigrationDocIds.toList())
+        }
+        hasUnindexedLibraryFiles = false
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
@@ -717,6 +734,11 @@ class DocumentRepository(private val context: Context) {
         withContext(Dispatchers.IO) {
             val result = pinCrypto.updateDocumentPin(id, rawPin)
             pendingPinRecoveryCount = pinCrypto.pendingRecoveryCount() + if (store.isBackupSyncPending) 1 else 0
+            val docsAfter = when (result) {
+                is PinUpdateResult.Success -> result.documents
+                is PinUpdateResult.Failure -> result.documents
+            }
+            inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(docsAfter)
             result
         }
 
@@ -735,6 +757,7 @@ class DocumentRepository(private val context: Context) {
                         deleteIfUnreferenced(target.thumbnailPath)
                     }
                     failedMigrationDocIds = failedMigrationDocIds - ids
+                    inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(mutation.data)
                 }
                 mutation
             }

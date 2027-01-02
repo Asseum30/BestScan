@@ -63,6 +63,7 @@ import com.bestscan.app.util.PdfTools
 @Composable
 fun HomeTab(
     documents: List<ScannedDocument>,
+    unavailableDocIds: Set<String> = emptySet(),
     currentLanguage: AppLanguage,
     onCycleLanguage: () -> Unit,
     onSmartScan: () -> Unit,
@@ -278,6 +279,7 @@ fun HomeTab(
             itemsIndexed(filtered.take(15), key = { _, doc -> doc.id }) { index, doc ->
                 RecentDocCard(
                     document = doc,
+                    isUnavailable = unavailableDocIds.contains(doc.id),
                     showQuickActions = index == 0,
                     onClick = { onOpenDocument(doc) },
                     onShare = { onShareDocument(doc) },
@@ -326,6 +328,7 @@ private fun HomeShortcutItem(
 @Composable
 private fun RecentDocCard(
     document: ScannedDocument,
+    isUnavailable: Boolean,
     showQuickActions: Boolean,
     onClick: () -> Unit,
     onShare: () -> Unit,
@@ -352,7 +355,7 @@ private fun RecentDocCard(
                 ) {
                     com.bestscan.app.ui.components.AsyncDocumentThumbnail(
                         thumbnailPath = document.thumbnailPath,
-                        isLocked = document.isLocked,
+                        isLocked = document.isLocked || isUnavailable,
                         contentDescription = document.name
                     )
                 }
@@ -369,11 +372,15 @@ private fun RecentDocCard(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "${PdfTools.formatDate(document.createdAt)}  •  ${document.pageCount} ${s.pagesLabel}",
+                        text = if (isUnavailable) {
+                            s.recoveryRequiredBadge
+                        } else {
+                            "${PdfTools.formatDate(document.createdAt)}  •  ${document.pageCount} ${s.pagesLabel}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (document.tags.isNotEmpty()) {
+                    if (!isUnavailable && document.tags.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = document.tags.joinToString("  ") { "#$it" },

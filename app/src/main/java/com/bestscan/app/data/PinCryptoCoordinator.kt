@@ -163,8 +163,12 @@ class PinCryptoCoordinator(
         }.toSet()
         val mismatched = documents.filter { doc ->
             val pdfFile = File(doc.pdfPath)
-            val encryptedOnDisk = pdfFile.exists() && crypto.isEncrypted(pdfFile)
-            (!doc.isLocked && encryptedOnDisk) || pendingJournalIds.contains(doc.id)
+            val pdfEncryptedOnDisk = pdfFile.exists() && crypto.isEncrypted(pdfFile)
+            val thumbEncryptedOnDisk = doc.thumbnailPath?.let { path ->
+                val thumbFile = File(path)
+                thumbFile.exists() && crypto.isEncrypted(thumbFile)
+            } == true
+            (!doc.isLocked && (pdfEncryptedOnDisk || thumbEncryptedOnDisk)) || pendingJournalIds.contains(doc.id)
         }.map { it.id }
         return (mismatched + pendingJournalIds).toSet()
     }

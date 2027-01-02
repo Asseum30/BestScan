@@ -133,9 +133,14 @@ class MetadataStore(private val baseDir: File) {
     }
 
     /**
+     * Returns true if either `metadata.json` or `metadata.json.bak` exists on disk.
+     */
+    fun hasAnyIndexFile(): Boolean = metadataFile.exists() || metadataBackup.exists()
+
+    /**
      * Returns true if [filePath] is referenced by either `metadata.json` or `metadata.json.bak`,
-     * or conservatively returns true if either existing file cannot be parsed cleanly or a
-     * backup sync repair is still pending.
+     * or conservatively returns true if no trusted index exists, either existing file cannot be
+     * parsed cleanly, or a backup sync repair is still pending.
      * Callers MUST verify this returns false before deleting replaced PDF/thumbnail generations.
      */
     suspend fun isFileReferencedByIndexOrBackup(filePath: String): Boolean = mutex.withLock {
@@ -146,7 +151,8 @@ class MetadataStore(private val baseDir: File) {
 
     /**
      * Returns the set of all PDF and thumbnail paths referenced by `metadata.json` and `metadata.json.bak`,
-     * or null if either existing index file is corrupted/unreadable or a backup sync is pending.
+     * or null if BOTH index files are missing, either existing index file is corrupted/unreadable,
+     * or a backup sync is pending.
      */
     suspend fun referencedFilePaths(): Set<String>? = mutex.withLock {
         if (isBackupSyncPending || metadataSyncMarker.exists()) return@withLock null
@@ -154,9 +160,14 @@ class MetadataStore(private val baseDir: File) {
     }
 
     private fun collectReferencedPathsLocked(): Set<String>? {
+        val existingIndexes = listOf(metadataFile, metadataBackup).filter { it.exists() }
+        if (existingIndexes.isEmpty()) {
+            // Neither primary nor backup index exists: never return an empty set that could
+            // be mistaken for an empty library and trigger destructive deletion of user files.
+            return null
+        }
         val refs = HashSet<String>()
-        for (file in listOf(metadataFile, metadataBackup)) {
-            if (!file.exists()) continue
+        for (file in existingIndexes) {
             try {
                 val array = JSONArray(file.readText(Charsets.UTF_8))
                 for (i in 0 until array.length()) {

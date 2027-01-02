@@ -6,6 +6,7 @@ import com.bestscan.app.util.PinManager
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -181,5 +182,31 @@ class StorageConsistencyTest {
 
         val res = service.updateDocumentPin(doc.id, "1234")
         assertTrue("Must fail closed on inconsistent protection state", res is PinUpdateResult.Failure)
+    }
+
+    @Test
+    fun missingBothIndexes_referencedFilePathsReturnsNullAndProtectsFiles() = runBlocking {
+        val strayPdf = File(tmp.root, "BestScan_Pages_edited.pdf").apply { writeText("edited_pdf") }
+        assertFalse(File(tmp.root, "metadata.json").exists())
+        assertFalse(File(tmp.root, "metadata.json.bak").exists())
+
+        assertFalse(store.hasAnyIndexFile())
+        assertNull("Missing both indexes must return null, never an empty set", store.referencedFilePaths())
+        assertTrue(
+            "Missing both indexes must conservatively treat files as referenced",
+            store.isFileReferencedByIndexOrBackup(strayPdf.absolutePath)
+        )
+    }
+
+    @Test
+    fun explicitEmptyIndex_stillAllowsExplicitDeletionToUnreferenceFile() = runBlocking {
+        val doc = seed()
+        val deleted = store.mutateDocuments(syncBackup = true) { emptyList() }
+        assertTrue(deleted is StorageReadResult.Success)
+        assertTrue(store.hasAnyIndexFile())
+
+        val refs = store.referencedFilePaths()
+        assertTrue("Explicit empty index should return an empty referenced set", refs != null && refs.isEmpty())
+        assertFalse(store.isFileReferencedByIndexOrBackup(doc.pdfPath))
     }
 }

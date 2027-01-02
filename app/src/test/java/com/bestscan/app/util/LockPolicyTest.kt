@@ -124,4 +124,38 @@ class LockPolicyTest {
         assertTrue(tracker.isEpochActive(epochBeforeRotation))
         assertEquals(setOf("doc_locked"), tracker.unlockedDocIds)
     }
+
+    @Test
+    fun evaluateAction_blocksSingleAndBatchActionsForInconsistentDocuments_whileAllowingHealthyOnes() {
+        val hash = PinManager.hashPin("1357", iterations = 2_000)
+        val inconsistent = fakeDoc("bad_1", pinHash = null) // metadata claims unlocked, disk is encrypted
+        val healthyUnlocked = fakeDoc("ok_1", pinHash = null)
+        val healthyLocked = fakeDoc("ok_2", pinHash = hash)
+        val unavailable = setOf(inconsistent.id)
+
+        // Single action on inconsistent doc -> blocked
+        val singleBad = LockPolicy.evaluateAction(listOf(inconsistent), unavailable)
+        assertTrue(singleBad is DocumentActionDecision.BlockedForRecovery)
+        assertEquals(listOf(inconsistent.id), (singleBad as DocumentActionDecision.BlockedForRecovery).blockedDocs.map { it.id })
+
+        // Batch action mixing inconsistent + healthy docs -> blocked
+        val batchMixed = LockPolicy.evaluateAction(listOf(healthyUnlocked, inconsistent, healthyLocked), unavailable)
+        assertTrue(batchMixed is DocumentActionDecision.BlockedForRecovery)
+        assertEquals(listOf(inconsistent.id), (batchMixed as DocumentActionDecision.BlockedForRecovery).blockedDocs.map { it.id })
+
+        // Stale session grant or unlocked metadata MUST NOT authorize an unavailable document
+        assertFalse(LockPolicy.isAuthorizedInSession(inconsistent, setOf(inconsistent.id), unavailable))
+        assertFalse(LockPolicy.isAuthorizedInSession(inconsistent, emptySet(), unavailable))
+        assertTrue(
+            LockPolicy.unauthorizedLockedDocs(listOf(inconsistent), emptySet(), unavailable).isEmpty()
+        )
+
+        // Healthy documents remain completely unaffected
+        assertEquals(DocumentActionDecision.Allow, LockPolicy.evaluateAction(listOf(healthyUnlocked), unavailable))
+        val lockedDecision = LockPolicy.evaluateAction(listOf(healthyUnlocked, healthyLocked), unavailable)
+        assertTrue(lockedDecision is DocumentActionDecision.RequirePin)
+        assertEquals(listOf(healthyLocked.id), (lockedDecision as DocumentActionDecision.RequirePin).lockedDocs.map { it.id })
+        assertTrue(LockPolicy.isAuthorizedInSession(healthyUnlocked, emptySet(), unavailable))
+        assertTrue(LockPolicy.isAuthorizedInSession(healthyLocked, setOf(healthyLocked.id), unavailable))
+    }
 }

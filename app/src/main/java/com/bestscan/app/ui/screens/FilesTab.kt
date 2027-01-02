@@ -79,6 +79,7 @@ private enum class SortOption { DATE, NAME, SIZE }
 fun FilesTab(
     documents: List<ScannedDocument>,
     folders: List<DocumentFolder>,
+    unavailableDocIds: Set<String> = emptySet(),
     onImportFiles: () -> Unit,
     onImportImages: () -> Unit,
     onCreateFolder: (String) -> Unit,
@@ -263,6 +264,7 @@ fun FilesTab(
                     val selected = selectedIds.contains(doc.id)
                     FileGridCard(
                         doc = doc,
+                        isUnavailable = unavailableDocIds.contains(doc.id),
                         isSelected = selected,
                         onClick = {
                             if (isMultiSelect) {
@@ -283,6 +285,7 @@ fun FilesTab(
                     val selected = selectedIds.contains(doc.id)
                     FileListCard(
                         doc = doc,
+                        isUnavailable = unavailableDocIds.contains(doc.id),
                         isMultiSelect = isMultiSelect,
                         isSelected = selected,
                         onClick = {
@@ -447,6 +450,7 @@ private fun FilesQuickCard(
 @Composable
 private fun FileListCard(
     doc: ScannedDocument,
+    isUnavailable: Boolean,
     isMultiSelect: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit,
@@ -482,7 +486,7 @@ private fun FileListCard(
             ) {
                 com.bestscan.app.ui.components.AsyncDocumentThumbnail(
                     thumbnailPath = doc.thumbnailPath,
-                    isLocked = doc.isLocked,
+                    isLocked = doc.isLocked || isUnavailable,
                     contentDescription = doc.name
                 )
             }
@@ -491,9 +495,13 @@ private fun FileListCard(
                 Text(doc.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    "${PdfTools.formatDate(doc.createdAt)} • ${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}",
+                    text = if (isUnavailable) {
+                        s.recoveryRequiredBadge
+                    } else {
+                        "${PdfTools.formatDate(doc.createdAt)} • ${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -520,6 +528,7 @@ private fun FileListCard(
 @Composable
 private fun FileGridCard(
     doc: ScannedDocument,
+    isUnavailable: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
@@ -544,14 +553,18 @@ private fun FileGridCard(
             ) {
                 com.bestscan.app.ui.components.AsyncDocumentThumbnail(
                     thumbnailPath = doc.thumbnailPath,
-                    isLocked = doc.isLocked,
+                    isLocked = doc.isLocked || isUnavailable,
                     contentDescription = doc.name,
                     iconSize = 36.dp
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(doc.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${doc.pageCount} ${s.pagesLabel}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = if (isUnavailable) s.recoveryRequiredBadge else "${doc.pageCount} ${s.pagesLabel}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

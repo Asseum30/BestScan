@@ -88,6 +88,12 @@ class SessionAuthorizationTracker(initiallyForeground: Boolean = true) {
     }
 }
 
+sealed class DocumentActionDecision {
+    data object Allow : DocumentActionDecision()
+    data class RequirePin(val lockedDocs: List<ScannedDocument>) : DocumentActionDecision()
+    data class BlockedForRecovery(val blockedDocs: List<ScannedDocument>) : DocumentActionDecision()
+}
+
 object LockPolicy {
 
     fun lockedDocumentsIn(docs: List<ScannedDocument>): List<ScannedDocument> =
@@ -96,13 +102,49 @@ object LockPolicy {
     fun requiresPin(docs: List<ScannedDocument>): Boolean =
         docs.any { it.isLocked }
 
+    fun isUnavailableForRecovery(doc: ScannedDocument?, unavailableDocIds: Set<String>): Boolean =
+        doc != null && unavailableDocIds.contains(doc.id)
+
+    fun unavailableDocumentsIn(
+        docs: List<ScannedDocument>,
+        unavailableDocIds: Set<String>
+    ): List<ScannedDocument> = docs.filter { unavailableDocIds.contains(it.id) }
+
+    /**
+     * Centralized routing decision for both single-document and multi-select batch actions.
+     * Any document in [unavailableDocIds] (inconsistent on-disk protection or unresolved PIN journal)
+     * blocks the entire action until recovery succeeds, even if its metadata claims unlocked.
+     */
+    fun evaluateAction(
+        targetDocs: List<ScannedDocument>,
+        unavailableDocIds: Set<String>
+    ): DocumentActionDecision {
+        val blocked = unavailableDocumentsIn(targetDocs, unavailableDocIds)
+        if (blocked.isNotEmpty()) {
+            return DocumentActionDecision.BlockedForRecovery(blocked)
+        }
+        val locked = lockedDocumentsIn(targetDocs)
+        return if (locked.isEmpty()) {
+            DocumentActionDecision.Allow
+        } else {
+            DocumentActionDecision.RequirePin(locked)
+        }
+    }
+
     /**
      * Checks whether [doc] may be displayed in the current in-memory foreground session.
+     * Documents in [unavailableDocIds] are ALWAYS denied regardless of [doc.isLocked] or
+     * any stale entry in [sessionUnlockedDocIds].
      * Locked documents require their ID to be present in [sessionUnlockedDocIds], which is
      * never saved to SavedStateHandle and is cleared whenever the app goes to background.
      */
-    fun isAuthorizedInSession(doc: ScannedDocument?, sessionUnlockedDocIds: Set<String>): Boolean {
+    fun isAuthorizedInSession(
+        doc: ScannedDocument?,
+        sessionUnlockedDocIds: Set<String>,
+        unavailableDocIds: Set<String> = emptySet()
+    ): Boolean {
         if (doc == null) return false
+        if (unavailableDocIds.contains(doc.id)) return false
         return !doc.isLocked || sessionUnlockedDocIds.contains(doc.id)
     }
 
@@ -110,22 +152,28 @@ object LockPolicy {
      * Returns true when a restored or currently referenced document is locked and no longer
      * authorized in the current foreground session (e.g., after process death or backgrounding).
      */
-    fun needsSessionReauth(doc: ScannedDocument?, sessionUnlockedDocIds: Set<String>): Boolean {
+    fun needsSessionReauth(
+        doc: ScannedDocument?,
+        sessionUnlockedDocIds: Set<String>,
+        unavailableDocIds: Set<String> = emptySet()
+    ): Boolean {
         if (doc == null) return false
+        if (unavailableDocIds.contains(doc.id)) return false
         return doc.isLocked && !sessionUnlockedDocIds.contains(doc.id)
     }
 
     /**
      * Returns all distinct locked documents among [candidates] that require PIN re-verification
-     * in the current foreground session.
+     * in the current foreground session (excluding documents blocked for security recovery).
      */
     fun unauthorizedLockedDocs(
         candidates: List<ScannedDocument?>,
-        sessionUnlockedDocIds: Set<String>
+        sessionUnlockedDocIds: Set<String>,
+        unavailableDocIds: Set<String> = emptySet()
     ): List<ScannedDocument> = candidates
         .filterNotNull()
         .distinctBy { it.id }
-        .filter { needsSessionReauth(it, sessionUnlockedDocIds) }
+        .filter { needsSessionReauth(it, sessionUnlockedDocIds, unavailableDocIds) }
 
     /**
      * When a new document is derived from one or more source documents

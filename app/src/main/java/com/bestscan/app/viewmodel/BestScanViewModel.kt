@@ -62,8 +62,10 @@ data class BestScanUiState(
     val language: AppLanguage = AppLanguage.AR,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val metadataCorrupted: Boolean = false,
+    val missingIndexRecoveryRequired: Boolean = false,
     val failedEncryptionMigrationCount: Int = 0,
     val pendingPinRecoveryCount: Int = 0,
+    val inconsistentProtectionDocIds: Set<String> = emptySet(),
     // Strictly in-memory OCR display state (never persisted to SavedStateHandle or rememberSaveable)
     val quickOcrResult: String? = null,
     val quickOcrSourceDocId: String? = null
@@ -84,13 +86,22 @@ data class BestScanUiState(
  *   monotonically increasing foreground [sessionEpoch].
  * - Backgrounding clears grants and increments [sessionEpoch], ensuring async operations started
  *   before backgrounding can never restore expired authorization upon completion.
+ * - Documents with inconsistent on-disk protection ([BestScanUiState.inconsistentProtectionDocIds])
+ *   have any stale session grants immediately revoked and are blocked for all single and batch
+ *   operations until verified recovery succeeds.
  * - Sensitive OCR output is held strictly in memory and cleared when authorization expires.
  * - Concurrent async operations use an atomic counter so `isBusy` never clears prematurely.
  */
-class BestScanViewModel(
+class BestScanViewModel internal constructor(
     application: Application,
-    private val savedStateHandle: SavedStateHandle
+    private val savedStateHandle: SavedStateHandle,
+    val repository: DocumentRepository
 ) : AndroidViewModel(application) {
+
+    constructor(
+        application: Application,
+        savedStateHandle: SavedStateHandle
+    ) : this(application, savedStateHandle, DocumentRepository(application))
 
     companion object {
         private const val KEY_SELECTED_TAB = "selected_tab"
@@ -103,7 +114,6 @@ class BestScanViewModel(
     }
 
     private val prefs = PreferencesManager(application)
-    val repository = DocumentRepository(application)
     val useCases = DocumentUseCases(application, repository)
 
     private val sessionAuth = SessionAuthorizationTracker(initiallyForeground = true)
@@ -164,17 +174,61 @@ class BestScanViewModel(
         viewModelScope.launch {
             val docs = repository.loadDocuments()
             val folders = repository.loadFolders()
-            repository.cleanupOrphanedFilesIfIdle()
-            _uiState.update {
-                it.copy(
-                    documents = docs,
-                    folders = folders,
-                    libraryLoaded = true,
-                    metadataCorrupted = repository.hasCorruptedMetadata,
-                    failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
-                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                )
+            syncRepositorySecurityState(docs = docs, folders = folders, markLibraryLoaded = true)
+        }
+    }
+
+    private fun syncRepositorySecurityState(
+        docs: List<ScannedDocument>? = null,
+        folders: List<DocumentFolder>? = null,
+        markLibraryLoaded: Boolean = false
+    ) {
+        val inconsistentIds = repository.inconsistentProtectionDocIds
+        if (inconsistentIds.isNotEmpty()) {
+            sessionAuth.revokeAll(inconsistentIds)
+        }
+        _uiState.update { state ->
+            val clearActive = state.activeDocumentId != null && inconsistentIds.contains(state.activeDocumentId)
+            if (clearActive) {
+                savedStateHandle[KEY_ACTIVE_DOC_ID] = null
             }
+            val clearOcr = state.quickOcrSourceDocId != null && inconsistentIds.contains(state.quickOcrSourceDocId)
+            state.copy(
+                documents = docs ?: state.documents,
+                folders = folders ?: state.folders,
+                libraryLoaded = if (markLibraryLoaded) true else state.libraryLoaded,
+                activeDocumentId = if (clearActive) null else state.activeDocumentId,
+                sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
+                metadataCorrupted = repository.hasCorruptedMetadata,
+                missingIndexRecoveryRequired = repository.hasUnindexedLibraryFiles,
+                failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
+                pendingPinRecoveryCount = repository.pendingPinRecoveryCount,
+                inconsistentProtectionDocIds = inconsistentIds,
+                quickOcrResult = if (clearOcr) null else state.quickOcrResult,
+                quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId
+            )
+        }
+    }
+
+    fun isBlockedForRecovery(docId: String?): Boolean =
+        docId != null && _uiState.value.inconsistentProtectionDocIds.contains(docId)
+
+    fun invalidateUnavailableGrants(docIds: Collection<String>) {
+        if (docIds.isEmpty()) return
+        val idSet = docIds.toSet()
+        sessionAuth.revokeAll(idSet)
+        _uiState.update { state ->
+            val clearActive = state.activeDocumentId != null && idSet.contains(state.activeDocumentId)
+            if (clearActive) {
+                savedStateHandle[KEY_ACTIVE_DOC_ID] = null
+            }
+            val clearOcr = state.quickOcrSourceDocId != null && idSet.contains(state.quickOcrSourceDocId)
+            state.copy(
+                activeDocumentId = if (clearActive) null else state.activeDocumentId,
+                sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
+                quickOcrResult = if (clearOcr) null else state.quickOcrResult,
+                quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId
+            )
         }
     }
 
@@ -182,30 +236,20 @@ class BestScanViewModel(
         viewModelScope.launch {
             val docs = repository.loadDocuments()
             val folders = repository.loadFolders()
-            _uiState.update {
-                it.copy(
-                    documents = docs,
-                    folders = folders,
-                    libraryLoaded = true,
-                    metadataCorrupted = repository.hasCorruptedMetadata,
-                    failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
-                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                )
-            }
+            syncRepositorySecurityState(docs = docs, folders = folders, markLibraryLoaded = true)
         }
     }
 
     fun retryEncryptionMigration(onComplete: (Boolean) -> Unit) = runBusy {
         val report = repository.retryLegacyEncryptionMigration()
         val docs = repository.loadDocuments()
-        _uiState.update {
-            it.copy(
-                documents = docs,
-                failedEncryptionMigrationCount = report.failedDocIds.size,
-                pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-            )
-        }
-        onComplete(!report.hasFailures && repository.pendingPinRecoveryCount == 0)
+        syncRepositorySecurityState(docs = docs, markLibraryLoaded = true)
+        onComplete(
+            !report.hasFailures &&
+                repository.pendingPinRecoveryCount == 0 &&
+                repository.inconsistentProtectionDocIds.isEmpty() &&
+                !repository.hasUnindexedLibraryFiles
+        )
     }
 
     fun selectTab(tab: Int) {
@@ -235,6 +279,11 @@ class BestScanViewModel(
     }
 
     fun markUnlockedForSession(docId: String, capturedEpoch: Long = sessionAuth.sessionEpoch): Boolean {
+        if (isBlockedForRecovery(docId)) {
+            sessionAuth.revoke(docId)
+            _uiState.update { it.copy(sessionUnlockedDocIds = sessionAuth.unlockedDocIds) }
+            return false
+        }
         val granted = sessionAuth.grant(docId, capturedEpoch)
         if (granted) {
             _uiState.update { it.copy(sessionUnlockedDocIds = sessionAuth.unlockedDocIds) }
@@ -263,6 +312,10 @@ class BestScanViewModel(
         markSessionUnlocked: Boolean = false,
         capturedEpoch: Long = sessionAuth.sessionEpoch
     ) {
+        if (doc != null && isBlockedForRecovery(doc.id)) {
+            invalidateUnavailableGrants(listOf(doc.id))
+            return
+        }
         savedStateHandle[KEY_ACTIVE_DOC_ID] = doc?.id
         if (doc != null && markSessionUnlocked) {
             sessionAuth.grant(doc.id, capturedEpoch)
@@ -302,16 +355,21 @@ class BestScanViewModel(
                 block()
             } finally {
                 val remaining = activeBusyCount.decrementAndGet().coerceAtLeast(0)
-                _uiState.update {
-                    it.copy(
-                        isBusy = remaining > 0,
-                        metadataCorrupted = repository.hasCorruptedMetadata,
-                        failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
-                        pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                    )
-                }
+                syncRepositorySecurityState()
+                _uiState.update { it.copy(isBusy = remaining > 0) }
             }
         }
+    }
+
+    private fun rejectIfUnavailable(
+        docIds: Collection<String>,
+        onError: (OperationErrorKind) -> Unit
+    ): Boolean {
+        val blocked = docIds.filter { isBlockedForRecovery(it) }
+        if (blocked.isEmpty()) return false
+        invalidateUnavailableGrants(blocked)
+        onError(OperationErrorKind.PROTECTION_RECOVERY_REQUIRED)
+        return true
     }
 
     fun handleScanResult(
@@ -332,7 +390,10 @@ class BestScanViewModel(
             ScanModeRequest.APPEND_TO_DOC -> {
                 val target = findDocumentById(targetDocIdForAppend)
                     ?: repository.loadDocuments().find { it.id == targetDocIdForAppend }
-                if (target != null && pageImageUris.isNotEmpty()) {
+                if (target != null && (isBlockedForRecovery(target.id) || repository.inconsistentProtectionDocIds.contains(target.id))) {
+                    invalidateUnavailableGrants(listOf(target.id))
+                    OperationResult.Failure(OperationErrorKind.PROTECTION_RECOVERY_REQUIRED)
+                } else if (target != null && pageImageUris.isNotEmpty()) {
                     when (val batch = useCases.appendPages(target, pageImageUris)) {
                         is OperationResult.Success -> {
                             succeededPages = batch.value.succeededPages
@@ -351,7 +412,7 @@ class BestScanViewModel(
             }
         }
         val docs = repository.loadDocuments()
-        _uiState.update { it.copy(documents = docs) }
+        syncRepositorySecurityState(docs = docs)
         when (result) {
             is OperationResult.Success -> {
                 // Never auto-grant session unlock for locked docs returning from external camera activity
@@ -374,7 +435,10 @@ class BestScanViewModel(
             ImageImportMode.APPEND_TO_DOC -> {
                 val target = findDocumentById(targetDocIdForAppend)
                     ?: repository.loadDocuments().find { it.id == targetDocIdForAppend }
-                if (target != null) {
+                if (target != null && (isBlockedForRecovery(target.id) || repository.inconsistentProtectionDocIds.contains(target.id))) {
+                    invalidateUnavailableGrants(listOf(target.id))
+                    OperationResult.Failure(OperationErrorKind.PROTECTION_RECOVERY_REQUIRED)
+                } else if (target != null) {
                     when (val batch = useCases.appendPages(target, uris)) {
                         is OperationResult.Success -> {
                             succeededPages = batch.value.succeededPages
@@ -399,7 +463,7 @@ class BestScanViewModel(
             }
         }
         val docs = repository.loadDocuments()
-        _uiState.update { it.copy(documents = docs) }
+        syncRepositorySecurityState(docs = docs)
         when (result) {
             is OperationResult.Success -> {
                 openActiveDocument(result.value, markSessionUnlocked = false)
@@ -417,7 +481,7 @@ class BestScanViewModel(
     ) = runBusy {
         val result = useCases.importPdf(uri, displayName)
         val docs = repository.loadDocuments()
-        _uiState.update { it.copy(documents = docs) }
+        syncRepositorySecurityState(docs = docs)
         when (result) {
             is OperationResult.Success -> {
                 openActiveDocument(result.value, markSessionUnlocked = false)
@@ -430,7 +494,7 @@ class BestScanViewModel(
     fun createFolder(name: String) {
         viewModelScope.launch {
             val folders = repository.createFolder(name)
-            _uiState.update { it.copy(folders = folders, metadataCorrupted = repository.hasCorruptedMetadata) }
+            syncRepositorySecurityState(folders = folders)
         }
     }
 
@@ -439,22 +503,13 @@ class BestScanViewModel(
         onError: (OperationErrorKind) -> Unit
     ): Boolean = when (result) {
         is RepositoryMutationResult.Success -> {
-            _uiState.update {
-                it.copy(
-                    documents = result.documents,
-                    metadataCorrupted = repository.hasCorruptedMetadata,
-                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                )
-            }
+            syncRepositorySecurityState(docs = result.documents)
             true
         }
         is RepositoryMutationResult.Failure -> {
-            _uiState.update {
-                it.copy(
-                    documents = result.documents,
-                    metadataCorrupted = it.metadataCorrupted || result.isMetadataCorrupted,
-                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                )
+            syncRepositorySecurityState(docs = result.documents)
+            if (result.isMetadataCorrupted) {
+                _uiState.update { it.copy(metadataCorrupted = true) }
             }
             val kind = when {
                 result.isMetadataCorrupted -> OperationErrorKind.METADATA_CORRUPTED
@@ -467,6 +522,7 @@ class BestScanViewModel(
     }
 
     fun renameDocument(id: String, newName: String, onError: (OperationErrorKind) -> Unit = {}) {
+        if (rejectIfUnavailable(listOf(id), onError)) return
         viewModelScope.launch {
             val result = repository.renameDocumentResult(id, newName)
             handleMutationResult(result, onError)
@@ -474,6 +530,7 @@ class BestScanViewModel(
     }
 
     fun updateTags(id: String, tags: List<String>, onError: (OperationErrorKind) -> Unit = {}) {
+        if (rejectIfUnavailable(listOf(id), onError)) return
         viewModelScope.launch {
             val result = repository.updateDocumentTagsResult(id, tags)
             handleMutationResult(result, onError)
@@ -486,6 +543,7 @@ class BestScanViewModel(
         onDone: (Boolean) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(listOf(id), onError)) return
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             when (val result = repository.updateDocumentPin(id, rawPin)) {
@@ -498,26 +556,18 @@ class BestScanViewModel(
                     } else {
                         sessionAuth.revoke(id)
                     }
-                    _uiState.update { state ->
-                        state.copy(
-                            documents = result.documents,
-                            sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
-                            pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                        )
-                    }
+                    syncRepositorySecurityState(docs = result.documents)
                     onDone(result.pinRemoved)
                 }
                 is PinUpdateResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            documents = result.documents,
-                            metadataCorrupted = it.metadataCorrupted || result.storageCorrupted,
-                            pendingPinRecoveryCount = repository.pendingPinRecoveryCount
-                        )
+                    syncRepositorySecurityState(docs = result.documents)
+                    if (result.storageCorrupted) {
+                        _uiState.update { it.copy(metadataCorrupted = true) }
                     }
-                    val kind = when (result.errorKind) {
-                        PinUpdateErrorKind.LOW_STORAGE -> OperationErrorKind.LOW_STORAGE
-                        PinUpdateErrorKind.STORAGE_CORRUPTED -> OperationErrorKind.METADATA_CORRUPTED
+                    val kind = when {
+                        repository.inconsistentProtectionDocIds.contains(id) -> OperationErrorKind.PROTECTION_RECOVERY_REQUIRED
+                        result.errorKind == PinUpdateErrorKind.LOW_STORAGE -> OperationErrorKind.LOW_STORAGE
+                        result.errorKind == PinUpdateErrorKind.STORAGE_CORRUPTED -> OperationErrorKind.METADATA_CORRUPTED
                         else -> OperationErrorKind.GENERIC
                     }
                     onError(kind)
@@ -527,6 +577,7 @@ class BestScanViewModel(
     }
 
     fun moveDocumentsToFolder(ids: Set<String>, folderId: String?, onError: (OperationErrorKind) -> Unit = {}) {
+        if (rejectIfUnavailable(ids, onError)) return
         viewModelScope.launch {
             val result = repository.moveDocumentsToFolderResult(ids, folderId)
             handleMutationResult(result, onError)
@@ -534,6 +585,7 @@ class BestScanViewModel(
     }
 
     fun deleteDocuments(ids: Set<String>, onError: (OperationErrorKind) -> Unit = {}) {
+        if (rejectIfUnavailable(ids, onError)) return
         viewModelScope.launch {
             val result = repository.deleteDocumentsResult(ids)
             if (handleMutationResult(result, onError)) {
@@ -560,10 +612,14 @@ class BestScanViewModel(
         onSuccess: (ScannedDocument) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) {
+            if (!sigBitmap.isRecycled) sigBitmap.recycle()
+            return
+        }
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             val res = useCases.signDocument(doc, sigBitmap, pageIndex)
-            _uiState.update { it.copy(documents = repository.loadDocuments()) }
+            syncRepositorySecurityState(docs = repository.loadDocuments())
             when (res) {
                 is OperationResult.Success -> {
                     openActiveDocument(res.value, markSessionUnlocked = true, capturedEpoch = capturedEpoch)
@@ -580,10 +636,11 @@ class BestScanViewModel(
         onSuccess: (ScannedDocument) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             val res = useCases.watermarkDocument(doc, text)
-            _uiState.update { it.copy(documents = repository.loadDocuments()) }
+            syncRepositorySecurityState(docs = repository.loadDocuments())
             when (res) {
                 is OperationResult.Success -> {
                     openActiveDocument(res.value, markSessionUnlocked = true, capturedEpoch = capturedEpoch)
@@ -601,10 +658,11 @@ class BestScanViewModel(
         onSuccess: (ScannedDocument) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             val res = useCases.editPages(doc, indices, asNewCopy)
-            _uiState.update { it.copy(documents = repository.loadDocuments()) }
+            syncRepositorySecurityState(docs = repository.loadDocuments())
             when (res) {
                 is OperationResult.Success -> {
                     openActiveDocument(res.value, markSessionUnlocked = true, capturedEpoch = capturedEpoch)
@@ -621,10 +679,11 @@ class BestScanViewModel(
         onSuccess: (ScannedDocument) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(docsToMerge.map { it.id }, onError)) return
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             val res = useCases.mergeDocuments(docsToMerge, mergedName)
-            _uiState.update { it.copy(documents = repository.loadDocuments()) }
+            syncRepositorySecurityState(docs = repository.loadDocuments())
             when (res) {
                 is OperationResult.Success -> {
                     openActiveDocument(res.value, markSessionUnlocked = true, capturedEpoch = capturedEpoch)
@@ -640,12 +699,13 @@ class BestScanViewModel(
         emptyFallback: String,
         onError: (OperationErrorKind) -> Unit
     ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
         val capturedEpoch = sessionAuth.captureForegroundEpoch()
         runBusy {
             when (val res = useCases.extractOcrText(doc, _uiState.value.language)) {
                 is OperationResult.Success -> {
                     // Bind OCR result display strictly to active foreground session epoch
-                    if (!doc.isLocked || sessionAuth.isEpochActive(capturedEpoch)) {
+                    if (!isBlockedForRecovery(doc.id) && (!doc.isLocked || sessionAuth.isEpochActive(capturedEpoch))) {
                         _uiState.update {
                             it.copy(
                                 quickOcrResult = res.value.ifBlank { emptyFallback },
@@ -664,10 +724,13 @@ class BestScanViewModel(
         emptyFallback: String,
         onReady: (File) -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.exportWordFile(doc, _uiState.value.language, emptyFallback)) {
-            is OperationResult.Success -> onReady(res.value)
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.exportWordFile(doc, _uiState.value.language, emptyFallback)) {
+                is OperationResult.Success -> onReady(res.value)
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 
@@ -675,10 +738,13 @@ class BestScanViewModel(
         doc: ScannedDocument,
         onReady: (File) -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.exportExcelFile(doc, _uiState.value.language)) {
-            is OperationResult.Success -> onReady(res.value)
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.exportExcelFile(doc, _uiState.value.language)) {
+                is OperationResult.Success -> onReady(res.value)
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 
@@ -686,10 +752,13 @@ class BestScanViewModel(
         doc: ScannedDocument,
         onSuccess: (PageBatchOutcome) -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.exportGalleryImages(doc)) {
-            is OperationResult.Success -> onSuccess(res.value)
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.exportGalleryImages(doc)) {
+                is OperationResult.Success -> onSuccess(res.value)
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 
@@ -700,10 +769,13 @@ class BestScanViewModel(
         doc: ScannedDocument,
         onReady: (List<File>) -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.createLongImagesForShare(doc)) {
-            is OperationResult.Success -> onReady(res.value)
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.createLongImagesForShare(doc)) {
+                is OperationResult.Success -> onReady(res.value)
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 
@@ -714,10 +786,13 @@ class BestScanViewModel(
         doc: ScannedDocument,
         onSuccess: (PageBatchOutcome) -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.saveLongImagesToGallery(doc)) {
-            is OperationResult.Success -> onSuccess(res.value)
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.saveLongImagesToGallery(doc)) {
+                is OperationResult.Success -> onSuccess(res.value)
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 
@@ -725,10 +800,13 @@ class BestScanViewModel(
         doc: ScannedDocument,
         onSuccess: () -> Unit,
         onError: (OperationErrorKind) -> Unit
-    ) = runBusy {
-        when (val res = useCases.exportToDownloads(doc)) {
-            is OperationResult.Success -> onSuccess()
-            is OperationResult.Failure -> onError(res.kind)
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        runBusy {
+            when (val res = useCases.exportToDownloads(doc)) {
+                is OperationResult.Success -> onSuccess()
+                is OperationResult.Failure -> onError(res.kind)
+            }
         }
     }
 }

@@ -546,6 +546,7 @@ fun PageEditorDialog(
 fun DocumentPickerDialog(
     title: String,
     documents: List<ScannedDocument>,
+    unavailableDocIds: Set<String> = emptySet(),
     onDismiss: () -> Unit,
     onPicked: (ScannedDocument) -> Unit
 ) {
@@ -559,18 +560,26 @@ fun DocumentPickerDialog(
             } else {
                 LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
                     items(documents, key = { it.id }) { doc ->
+                        val isUnavailable = unavailableDocIds.contains(doc.id)
                         ListItem(
                             headlineContent = {
                                 Text(doc.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             supportingContent = {
-                                Text("${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}")
+                                Text(
+                                    text = if (isUnavailable) {
+                                        s.recoveryRequiredBadge
+                                    } else {
+                                        "${doc.pageCount} ${s.pagesLabel} • ${PdfTools.formatFileSize(doc.fileSizeBytes)}"
+                                    },
+                                    color = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             },
                             leadingContent = {
                                 Icon(
-                                    imageVector = if (doc.isLocked) Icons.Default.Lock else Icons.Default.PictureAsPdf,
+                                    imageVector = if (doc.isLocked || isUnavailable) Icons.Default.Lock else Icons.Default.PictureAsPdf,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = if (isUnavailable) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
                                 )
                             },
                             modifier = Modifier.clickable { onPicked(doc) }

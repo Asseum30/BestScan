@@ -179,6 +179,9 @@ data class AppStrings(
     val retry: String,
     val partialPagesNotice: String,
     val saveLongImageToGallery: String,
+    val errorProtectionRecoveryRequired: String,
+    val errorMissingIndexRecovery: String,
+    val recoveryRequiredBadge: String,
     val errorGeneric: String
 )
 
@@ -324,6 +327,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "إعادة المحاولة",
         partialPagesNotice = "تمت معالجة %1\$d صفحة بنجاح وفشل %2\$d صفحة",
         saveLongImageToGallery = "حفظ كصورة طويلة بالمعرض",
+        errorProtectionRecoveryRequired = "هذا المستند غير متاح حالياً بسبب عدم تطابق حالة الحماية. أعد محاولة الاسترداد أولاً.",
+        errorMissingIndexRecovery = "تم العثور على ملفات مستندات بدون فهرس موثوق. تم الحفاظ على ملفاتك ولن تُحذف، ويلزم الاسترداد قبل عرضها.",
+        recoveryRequiredBadge = "يلزم استرداد الحماية",
         errorGeneric = "حدث خطأ أثناء العملية، حاول مرة أخرى"
     )
 
@@ -466,6 +472,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "Retry",
         partialPagesNotice = "Processed %1\$d page(s); %2\$d page(s) failed",
         saveLongImageToGallery = "Save Long Image to Gallery",
+        errorProtectionRecoveryRequired = "This document is temporarily unavailable due to an inconsistent lock state. Retry security recovery first.",
+        errorMissingIndexRecovery = "Existing document files were found without a trusted index. Your files are preserved and will not be deleted; recovery is required before viewing them.",
+        recoveryRequiredBadge = "Recovery required",
         errorGeneric = "Operation failed, please try again"
     )
 
@@ -608,6 +617,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "Réessayer",
         partialPagesNotice = "%1\$d page(s) traitée(s) ; %2\$d page(s) en échec",
         saveLongImageToGallery = "Enregistrer image longue dans la galerie",
+        errorProtectionRecoveryRequired = "Ce document est temporairement indisponible en raison d'un état de verrouillage incohérent. Réessayez la récupération de sécurité.",
+        errorMissingIndexRecovery = "Des fichiers de documents existent sans index fiable. Vos fichiers sont préservés et ne seront pas supprimés ; une récupération est requise.",
+        recoveryRequiredBadge = "Récupération requise",
         errorGeneric = "Une erreur est survenue"
     )
 
@@ -750,6 +762,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "Erneut versuchen",
         partialPagesNotice = "%1\$d Seite(n) verarbeitet; %2\$d Seite(n) fehlgeschlagen",
         saveLongImageToGallery = "Langes Bild in Galerie speichern",
+        errorProtectionRecoveryRequired = "Dieses Dokument ist wegen eines inkonsistenten Schutzstatus vorübergehend nicht verfügbar. Starten Sie die Wiederherstellung erneut.",
+        errorMissingIndexRecovery = "Vorhandene Dokumentdateien wurden ohne vertrauenswürdigen Index gefunden. Ihre Dateien bleiben erhalten; eine Wiederherstellung ist erforderlich.",
+        recoveryRequiredBadge = "Wiederherstellung erforderlich",
         errorGeneric = "Vorgang fehlgeschlagen"
     )
 
@@ -892,6 +907,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "Reintentar",
         partialPagesNotice = "%1\$d página(s) procesada(s); %2\$d página(s) fallaron",
         saveLongImageToGallery = "Guardar imagen larga en la galería",
+        errorProtectionRecoveryRequired = "Este documento no está disponible temporalmente por un estado de bloqueo inconsistente. Reintenta la recuperación de seguridad.",
+        errorMissingIndexRecovery = "Se encontraron archivos de documentos sin un índice confiable. Tus archivos se conservan y no se eliminarán; se requiere recuperación.",
+        recoveryRequiredBadge = "Recuperación requerida",
         errorGeneric = "Ocurrió un error, inténtalo de nuevo"
     )
 
@@ -1034,6 +1052,9 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         retry = "Tekrar Dene",
         partialPagesNotice = "%1\$d sayfa işlendi; %2\$d sayfa başarısız oldu",
         saveLongImageToGallery = "Uzun Görüntüyü Galeriye Kaydet",
+        errorProtectionRecoveryRequired = "Tutarsız kilit durumu nedeniyle bu belge geçici olarak kullanılamıyor. Önce güvenlik kurtarmayı yeniden deneyin.",
+        errorMissingIndexRecovery = "Güvenilir dizin olmadan mevcut belge dosyaları bulundu. Dosyalarınız korundu ve silinmeyecek; görüntülemeden önce kurtarma gerekiyor.",
+        recoveryRequiredBadge = "Kurtarma gerekli",
         errorGeneric = "İşlem başarısız oldu, tekrar deneyin"
     )
 }
