@@ -124,6 +124,70 @@ class DocumentCryptoEngine(
         }
     }
 
+    /**
+     * Decrypts [sourceFile] strictly in memory (or returns raw file bytes if plaintext)
+     * so encrypted draft previews and manifests never touch plaintext disk storage.
+     */
+    fun decryptToBytes(sourceFile: File): ByteArray {
+        if (!isEncrypted(sourceFile)) return sourceFile.readBytes()
+        FileInputStream(sourceFile).use { fis ->
+            val header = ByteArray(MAGIC_HEADER.size)
+            if (readFully(fis, header) != MAGIC_HEADER.size || !header.contentEquals(MAGIC_HEADER)) {
+                throw IOException("Invalid encrypted header")
+            }
+            val iv = ByteArray(IV_SIZE_BYTES)
+            if (readFully(fis, iv) != IV_SIZE_BYTES) {
+                throw IOException("Truncated GCM IV")
+            }
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, keyProvider(), GCMParameterSpec(TAG_SIZE_BITS, iv))
+            val out = java.io.ByteArrayOutputStream(sourceFile.length().toInt().coerceAtLeast(64))
+            val buf = ByteArray(CHUNK_SIZE_BYTES)
+            while (true) {
+                val read = fis.read(buf)
+                if (read == -1) break
+                val dec = cipher.update(buf, 0, read)
+                if (dec != null && dec.isNotEmpty()) out.write(dec)
+            }
+            val finalBytes = cipher.doFinal()
+            if (finalBytes != null && finalBytes.isNotEmpty()) out.write(finalBytes)
+            return out.toByteArray()
+        }
+    }
+
+    /**
+     * Atomically writes [plainBytes] encrypted with AES-256-GCM to [targetFile] with fsync.
+     */
+    fun writeEncryptedBytes(targetFile: File, plainBytes: ByteArray): Boolean {
+        val parent = targetFile.parentFile ?: return false
+        if (!parent.exists()) parent.mkdirs()
+        val tmp = File(parent, "${targetFile.name}.${UUID.randomUUID().toString().take(8)}.enc.tmp")
+        return try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
+            val iv = cipher.iv
+            if (iv == null || iv.size != IV_SIZE_BYTES) {
+                throw IOException("Unexpected GCM IV length")
+            }
+            FileOutputStream(tmp).use { fos ->
+                fos.write(MAGIC_HEADER)
+                fos.write(iv)
+                val encrypted = cipher.doFinal(plainBytes)
+                if (encrypted != null && encrypted.isNotEmpty()) {
+                    fos.write(encrypted)
+                }
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!isEncrypted(tmp)) throw IOException("Encrypted output verification failed")
+            replaceSafelyWithoutDeletingOriginalFirst(tmp, targetFile)
+            true
+        } catch (_: Exception) {
+            runCatching { tmp.delete() }
+            false
+        }
+    }
+
     internal fun encryptStream(plainFile: File, outputFile: File) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
@@ -260,6 +324,11 @@ object DocumentCrypto : FileCryptoOperations {
     override fun encryptFileInPlace(file: File): Boolean = engine.encryptFileInPlace(file)
 
     override fun decryptFileInPlace(file: File): Boolean = engine.decryptFileInPlace(file)
+
+    fun decryptToBytes(sourceFile: File): ByteArray = engine.decryptToBytes(sourceFile)
+
+    fun writeEncryptedBytes(targetFile: File, plainBytes: ByteArray): Boolean =
+        engine.writeEncryptedBytes(targetFile, plainBytes)
 
     /**
      * Provides a readable plaintext file: if [sourceFile] is plaintext, returns it directly;

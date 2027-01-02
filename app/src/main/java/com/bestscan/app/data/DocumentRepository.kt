@@ -244,6 +244,16 @@ class DocumentRepository(private val context: Context) {
             folders to docs
         }
 
+    private suspend fun cleanupUncommittedOutputs(vararg files: File?) {
+        files.filterNotNull().forEach { file ->
+            if (!store.isFileReferencedByIndexOrBackup(file.absolutePath) &&
+                !pinCrypto.journalReferencedPaths().contains(file.absolutePath)
+            ) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     private suspend fun insertDocument(
         name: String,
         pdfFile: File,
@@ -255,61 +265,68 @@ class DocumentRepository(private val context: Context) {
         val id = UUID.randomUUID().toString()
         val thumbFile = File(docsDir, "thumb_$id.jpg")
         return withInFlightOutputs(pdfFile, thumbFile) {
-            if (!isNonEmptyFile(pdfFile)) {
-                return@withInFlightOutputs null
-            }
-            val hasThumb = PdfTools.generateThumbnail(pdfFile, thumbFile) && isNonEmptyFile(thumbFile)
-            val actualPages = pageCount.takeIf { it > 0 } ?: PdfTools.getPdfPageCount(pdfFile).coerceAtLeast(1)
-
-            if (!pinHash.isNullOrBlank()) {
-                val encrypted = encryptFilesIfLocked(pdfFile, if (hasThumb) thumbFile else null, isLocked = true)
-                if (!encrypted) {
-                    runCatching { pdfFile.delete() }
-                    if (hasThumb) runCatching { thumbFile.delete() }
+            var committed = false
+            try {
+                if (!isNonEmptyFile(pdfFile)) {
                     return@withInFlightOutputs null
                 }
-            }
+                val hasThumb = PdfTools.generateThumbnail(pdfFile, thumbFile) && isNonEmptyFile(thumbFile)
+                if (!hasThumb) runCatching { thumbFile.delete() }
+                val actualPages = pageCount.takeIf { it > 0 } ?: PdfTools.getPdfPageCount(pdfFile).coerceAtLeast(1)
 
-            onOutputCreatedForTest?.invoke(pdfFile)
-
-            // Re-verify output existence and validity immediately before committing metadata
-            if (!isNonEmptyFile(pdfFile)) {
-                if (hasThumb) runCatching { thumbFile.delete() }
-                return@withInFlightOutputs null
-            }
-            val verifiedThumbPath = if (hasThumb && isNonEmptyFile(thumbFile)) thumbFile.absolutePath else null
-
-            val newDoc = ScannedDocument(
-                id = id,
-                name = name,
-                pdfPath = pdfFile.absolutePath,
-                thumbnailPath = verifiedThumbPath,
-                pageCount = actualPages,
-                createdAt = System.currentTimeMillis(),
-                scanMode = scanMode,
-                fileSizeBytes = pdfFile.length(),
-                folderId = folderId,
-                pinHash = pinHash
-            )
-
-            // If both indexes were absent while older unindexed files already sit on disk,
-            // persist them in recovery_unindexed.json BEFORE creating a fresh metadata.json
-            // (current in-flight pdfFile/thumbFile are excluded automatically).
-            if (!store.hasAnyIndexFile()) {
-                refreshUnindexedRecoveryState()
-            }
-
-            val res = store.mutateDocuments(syncBackup = true) { listOf(newDoc) + it }
-            if (res is StorageReadResult.Success && isNonEmptyFile(pdfFile)) {
-                newDoc
-            } else {
-                if (!store.isFileReferencedByIndexOrBackup(pdfFile.absolutePath)) {
-                    runCatching { pdfFile.delete() }
+                if (!pinHash.isNullOrBlank()) {
+                    val encrypted = encryptFilesIfLocked(pdfFile, if (hasThumb) thumbFile else null, isLocked = true)
+                    val verifiedEncrypted = encrypted &&
+                        DocumentCrypto.isEncrypted(pdfFile) &&
+                        (!hasThumb || DocumentCrypto.isEncrypted(thumbFile))
+                    if (!verifiedEncrypted) {
+                        cleanupUncommittedOutputs(pdfFile, thumbFile)
+                        return@withInFlightOutputs null
+                    }
                 }
-                if (verifiedThumbPath != null && !store.isFileReferencedByIndexOrBackup(verifiedThumbPath)) {
-                    runCatching { thumbFile.delete() }
+
+                onOutputCreatedForTest?.invoke(pdfFile)
+
+                // Re-verify output existence and validity immediately before committing metadata
+                if (!isNonEmptyFile(pdfFile)) {
+                    cleanupUncommittedOutputs(pdfFile, thumbFile)
+                    return@withInFlightOutputs null
                 }
-                null
+                val verifiedThumbPath = if (hasThumb && isNonEmptyFile(thumbFile)) thumbFile.absolutePath else null
+
+                val newDoc = ScannedDocument(
+                    id = id,
+                    name = name,
+                    pdfPath = pdfFile.absolutePath,
+                    thumbnailPath = verifiedThumbPath,
+                    pageCount = actualPages,
+                    createdAt = System.currentTimeMillis(),
+                    scanMode = scanMode,
+                    fileSizeBytes = pdfFile.length(),
+                    folderId = folderId,
+                    pinHash = pinHash
+                )
+
+                // If both indexes were absent while older unindexed files already sit on disk,
+                // persist them in recovery_unindexed.json BEFORE creating a fresh metadata.json
+                // (current in-flight pdfFile/thumbFile are excluded automatically).
+                if (!store.hasAnyIndexFile()) {
+                    refreshUnindexedRecoveryState()
+                }
+
+                val res = store.mutateDocuments(syncBackup = true) { listOf(newDoc) + it }
+                if (res is StorageReadResult.Success && isNonEmptyFile(pdfFile)) {
+                    committed = true
+                    newDoc
+                } else {
+                    cleanupUncommittedOutputs(pdfFile, thumbFile)
+                    null
+                }
+            } catch (t: Throwable) {
+                if (!committed) {
+                    cleanupUncommittedOutputs(pdfFile, thumbFile)
+                }
+                throw t
             }
         }
     }
@@ -647,87 +664,242 @@ class DocumentRepository(private val context: Context) {
         val stamp = uniqueFileStamp()
         val pdfFile = File(docsDir, "BestScan_$stamp.pdf")
         withInFlightOutputs(pdfFile) {
-            val outcome = PdfTools.createPdfFromImageFiles(imageFiles, pdfFile, addTimestamp = applyTimestamp)
-            if (outcome.succeededCount == 0 || !isNonEmptyFile(pdfFile)) {
-                runCatching { pdfFile.delete() }
-                return@withInFlightOutputs null
+            var committed = false
+            try {
+                val outcome = PdfTools.createPdfFromImageFiles(
+                    imageFiles = imageFiles,
+                    outputPdf = pdfFile,
+                    addTimestamp = applyTimestamp,
+                    requireAllPages = true
+                )
+                val validAllPages = outcome.failedCount == 0 &&
+                    outcome.succeededCount == imageFiles.size &&
+                    outcome.totalPages == imageFiles.size &&
+                    isNonEmptyFile(pdfFile) &&
+                    PdfTools.verifyPdfIntegrity(pdfFile, imageFiles.size)
+                if (!validAllPages) {
+                    cleanupUncommittedOutputs(pdfFile)
+                    return@withInFlightOutputs null
+                }
+                val cleanName = title.trim().ifBlank { "BestScan ${displayStamp()}" }
+                val doc = insertDocument(cleanName, pdfFile, outcome.totalPages, scanMode)
+                if (doc != null) {
+                    committed = true
+                } else {
+                    cleanupUncommittedOutputs(pdfFile)
+                }
+                doc
+            } catch (t: Throwable) {
+                if (!committed) {
+                    cleanupUncommittedOutputs(pdfFile)
+                }
+                throw t
             }
-            val cleanName = title.trim().ifBlank { "BestScan ${displayStamp()}" }
-            insertDocument(cleanName, pdfFile, outcome.totalPages, scanMode)
         }
     }
 
     suspend fun replaceDocumentFromImageFiles(
         sourceDoc: ScannedDocument,
         imageFiles: List<File>,
-        newName: String
+        newName: String,
+        expectedSourcePdfPath: String? = null,
+        expectedSourcePageCount: Int? = null
     ): ScannedDocument? = withContext(Dispatchers.IO) {
         if (imageFiles.isEmpty()) return@withContext null
         pinCrypto.withDocumentLock(sourceDoc.id) {
             val latestSource = (store.readDocuments() as? StorageReadResult.Success)
                 ?.data?.find { it.id == sourceDoc.id } ?: return@withDocumentLock null
+            if (expectedSourcePdfPath != null && latestSource.pdfPath != expectedSourcePdfPath) {
+                return@withDocumentLock null
+            }
+            if (expectedSourcePageCount != null && latestSource.pageCount != expectedSourcePageCount) {
+                return@withDocumentLock null
+            }
             val stamp = uniqueFileStamp()
             val newPdf = File(docsDir, "BestScan_Edited_$stamp.pdf")
             val newThumbFile = File(docsDir, "thumb_${latestSource.id}_$stamp.jpg")
 
             withInFlightOutputs(newPdf, newThumbFile) {
-                val outcome = PdfTools.createPdfFromImageFiles(imageFiles, newPdf, addTimestamp = false)
-                if (outcome.succeededCount == 0 || !isNonEmptyFile(newPdf)) {
-                    runCatching { newPdf.delete() }
-                    return@withInFlightOutputs null
-                }
-
-                val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile) && isNonEmptyFile(newThumbFile)
-                if (latestSource.isLocked) {
-                    val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
-                    if (!encrypted) {
-                        runCatching { newPdf.delete() }
-                        if (hasThumb) runCatching { newThumbFile.delete() }
+                var committed = false
+                try {
+                    val outcome = PdfTools.createPdfFromImageFiles(
+                        imageFiles = imageFiles,
+                        outputPdf = newPdf,
+                        addTimestamp = false,
+                        requireAllPages = true
+                    )
+                    val validAllPages = outcome.failedCount == 0 &&
+                        outcome.succeededCount == imageFiles.size &&
+                        outcome.totalPages == imageFiles.size &&
+                        isNonEmptyFile(newPdf) &&
+                        PdfTools.verifyPdfIntegrity(newPdf, imageFiles.size)
+                    if (!validAllPages) {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
                         return@withInFlightOutputs null
                     }
-                }
-
-                onOutputCreatedForTest?.invoke(newPdf)
-
-                if (!isNonEmptyFile(newPdf)) {
-                    if (hasThumb) runCatching { newThumbFile.delete() }
-                    return@withInFlightOutputs null
-                }
-                val verifiedThumbPath = if (hasThumb && isNonEmptyFile(newThumbFile)) {
-                    newThumbFile.absolutePath
-                } else {
-                    latestSource.thumbnailPath
-                }
-
-                val cleanName = newName.trim().ifBlank { latestSource.name }
-                val updated = latestSource.copy(
-                    name = cleanName,
-                    pdfPath = newPdf.absolutePath,
-                    thumbnailPath = verifiedThumbPath,
-                    pageCount = outcome.totalPages,
-                    fileSizeBytes = newPdf.length()
-                )
-                val res = store.mutateDocuments(syncBackup = true) { list ->
-                    list.map { if (it.id == latestSource.id) updated else it }
-                }
-                if (res is StorageReadResult.Success && isNonEmptyFile(newPdf)) {
-                    if (!res.backupSyncPending) {
-                        deleteIfUnreferenced(latestSource.pdfPath)
-                        if (verifiedThumbPath != null && latestSource.thumbnailPath != null && latestSource.thumbnailPath != verifiedThumbPath) {
-                            deleteIfUnreferenced(latestSource.thumbnailPath)
-                        }
+                    val committedDoc = commitReplacedDocumentPdf(
+                        latestSource = latestSource,
+                        newPdf = newPdf,
+                        newThumbFile = newThumbFile,
+                        pageCount = outcome.totalPages,
+                        newName = newName
+                    )
+                    if (committedDoc != null) {
+                        committed = true
+                    } else {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
                     }
-                    updated
-                } else {
-                    if (!store.isFileReferencedByIndexOrBackup(newPdf.absolutePath)) {
-                        runCatching { newPdf.delete() }
+                    committedDoc
+                } catch (t: Throwable) {
+                    if (!committed) {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
                     }
-                    if (hasThumb && !store.isFileReferencedByIndexOrBackup(newThumbFile.absolutePath)) {
-                        runCatching { newThumbFile.delete() }
-                    }
-                    null
+                    throw t
                 }
             }
+        }
+    }
+
+    /**
+     * Saves Studio edits on an existing document while preserving original digital PDF content:
+     * - No-op save (same pages, order, zero edits, same title): leaves PDF bytes & metadata untouched.
+     * - Rename-only save (same pages, order, zero edits, new title): updates metadata only without rewriting PDF.
+     * - Visual edits / page deletion / reorder: imports unchanged pages losslessly via PdfBox
+     *   and renders only modified pages, requiring zero failed pages and verified PDF/encryption integrity.
+     */
+    suspend fun replaceDocumentFromStudioPages(
+        sourceDoc: ScannedDocument,
+        pages: List<com.bestscan.app.util.StudioPageState>,
+        newName: String,
+        expectedSourcePdfPath: String? = null,
+        expectedSourcePageCount: Int? = null
+    ): ScannedDocument? = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) return@withContext null
+        pinCrypto.withDocumentLock(sourceDoc.id) {
+            val latestSource = (store.readDocuments() as? StorageReadResult.Success)
+                ?.data?.find { it.id == sourceDoc.id } ?: return@withDocumentLock null
+            if (expectedSourcePdfPath != null && latestSource.pdfPath != expectedSourcePdfPath) {
+                return@withDocumentLock null
+            }
+            if (expectedSourcePageCount != null && latestSource.pageCount != expectedSourcePageCount) {
+                return@withDocumentLock null
+            }
+
+            val cleanName = newName.trim().ifBlank { latestSource.name }
+            val pagesUnchanged = pages.size == latestSource.pageCount &&
+                pages.indices.all { i -> pages[i].sourcePageIndex == i && !pages[i].hasVisualEdits }
+
+            if (pagesUnchanged && cleanName == latestSource.name) {
+                // Byte-identical no-op save: never rewrite PDF or thumbnail
+                return@withDocumentLock latestSource
+            }
+
+            if (pagesUnchanged) {
+                // Rename-only save: update metadata only, leaving PDF bytes, path, and lock state untouched
+                val renamed = latestSource.copy(name = cleanName)
+                val res = store.mutateDocuments(syncBackup = true) { list ->
+                    list.map { if (it.id == latestSource.id) renamed else it }
+                }
+                return@withDocumentLock if (res is StorageReadResult.Success) renamed else null
+            }
+
+            val stamp = uniqueFileStamp()
+            val newPdf = File(docsDir, "BestScan_Edited_$stamp.pdf")
+            val newThumbFile = File(docsDir, "thumb_${latestSource.id}_$stamp.jpg")
+
+            withInFlightOutputs(newPdf, newThumbFile) {
+                var committed = false
+                try {
+                    val outcome = withReadablePdf(latestSource) { readablePdf ->
+                        PdfTools.buildEditedPdfPreservingSourcePages(readablePdf, pages, newPdf)
+                    }
+                    val validAllPages = outcome.failedCount == 0 &&
+                        outcome.succeededCount == pages.size &&
+                        outcome.totalPages == pages.size &&
+                        isNonEmptyFile(newPdf) &&
+                        PdfTools.verifyPdfIntegrity(newPdf, pages.size)
+                    if (!validAllPages) {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
+                        return@withInFlightOutputs null
+                    }
+                    val committedDoc = commitReplacedDocumentPdf(
+                        latestSource = latestSource,
+                        newPdf = newPdf,
+                        newThumbFile = newThumbFile,
+                        pageCount = outcome.totalPages,
+                        newName = cleanName
+                    )
+                    if (committedDoc != null) {
+                        committed = true
+                    } else {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
+                    }
+                    committedDoc
+                } catch (t: Throwable) {
+                    if (!committed) {
+                        cleanupUncommittedOutputs(newPdf, newThumbFile)
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    private suspend fun commitReplacedDocumentPdf(
+        latestSource: ScannedDocument,
+        newPdf: File,
+        newThumbFile: File,
+        pageCount: Int,
+        newName: String
+    ): ScannedDocument? {
+        val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile) && isNonEmptyFile(newThumbFile)
+        if (!hasThumb) runCatching { newThumbFile.delete() }
+
+        if (latestSource.isLocked) {
+            val encrypted = encryptFilesIfLocked(newPdf, if (hasThumb) newThumbFile else null, isLocked = true)
+            val verifiedEncrypted = encrypted &&
+                DocumentCrypto.isEncrypted(newPdf) &&
+                (!hasThumb || DocumentCrypto.isEncrypted(newThumbFile))
+            if (!verifiedEncrypted) {
+                cleanupUncommittedOutputs(newPdf, newThumbFile)
+                return null
+            }
+        }
+
+        onOutputCreatedForTest?.invoke(newPdf)
+
+        if (!isNonEmptyFile(newPdf)) {
+            cleanupUncommittedOutputs(newPdf, newThumbFile)
+            return null
+        }
+        val verifiedThumbPath = if (hasThumb && isNonEmptyFile(newThumbFile)) {
+            newThumbFile.absolutePath
+        } else {
+            latestSource.thumbnailPath
+        }
+
+        val cleanName = newName.trim().ifBlank { latestSource.name }
+        val updated = latestSource.copy(
+            name = cleanName,
+            pdfPath = newPdf.absolutePath,
+            thumbnailPath = verifiedThumbPath,
+            pageCount = pageCount,
+            fileSizeBytes = newPdf.length()
+        )
+        val res = store.mutateDocuments(syncBackup = true) { list ->
+            list.map { if (it.id == latestSource.id) updated else it }
+        }
+        return if (res is StorageReadResult.Success && isNonEmptyFile(newPdf)) {
+            if (!res.backupSyncPending) {
+                deleteIfUnreferenced(latestSource.pdfPath)
+                if (verifiedThumbPath != null && latestSource.thumbnailPath != null && latestSource.thumbnailPath != verifiedThumbPath) {
+                    deleteIfUnreferenced(latestSource.thumbnailPath)
+                }
+            }
+            updated
+        } else {
+            cleanupUncommittedOutputs(newPdf, newThumbFile)
+            null
         }
     }
 

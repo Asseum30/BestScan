@@ -76,15 +76,28 @@ data class TextOverlay(
 data class StudioPageState(
     val id: String = UUID.randomUUID().toString(),
     val sourceFile: File,
+    val sourcePageIndex: Int? = null,
     val filter: ScanFilter = ScanFilter.ORIGINAL,
     val rotationDegrees: Int = 0,
     val cropRect: NormalizedCropRect = NormalizedCropRect(),
     val strokes: List<DrawStroke> = emptyList(),
     val textOverlays: List<TextOverlay> = emptyList(),
     val signatureBitmap: Bitmap? = null,
+    val signatureFilePath: String? = null,
     val watermarkText: String? = null,
     val pageTitle: String? = null
-)
+) {
+    val hasVisualEdits: Boolean
+        get() = filter != ScanFilter.ORIGINAL ||
+            ((rotationDegrees % 360) + 360) % 360 != 0 ||
+            !cropRect.isFull ||
+            strokes.isNotEmpty() ||
+            textOverlays.isNotEmpty() ||
+            signatureBitmap != null ||
+            !signatureFilePath.isNullOrBlank() ||
+            !watermarkText.isNullOrBlank() ||
+            !pageTitle.isNullOrBlank()
+}
 
 /**
  * Memory-bounded bitmap editing, filter, crop, markup, and studio cache helper.
@@ -178,6 +191,22 @@ object ImageEditorUtils {
         }
     }
 
+    fun isValidImageFile(file: File): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            if (DocumentCrypto.isEncrypted(file)) {
+                val bytes = DocumentCrypto.decryptToBytes(file)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            } else {
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+            }
+            bounds.outWidth > 0 && bounds.outHeight > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun decodeBoundedBitmap(
         file: File,
         maxDimension: Int = 1800,
@@ -185,8 +214,17 @@ object ImageEditorUtils {
     ): Bitmap? {
         if (!file.exists() || file.length() <= 0L) return null
         return try {
+            val encryptedBytes = if (DocumentCrypto.isEncrypted(file)) {
+                DocumentCrypto.decryptToBytes(file)
+            } else {
+                null
+            }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (encryptedBytes != null) {
+                BitmapFactory.decodeByteArray(encryptedBytes, 0, encryptedBytes.size, bounds)
+            } else {
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+            }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
             val (targetW, targetH) = BitmapBudget.computeRenderDimensions(
@@ -206,7 +244,11 @@ object ImageEditorUtils {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (encryptedBytes != null) {
+                BitmapFactory.decodeByteArray(encryptedBytes, 0, encryptedBytes.size, opts)
+            } else {
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+            }
         } catch (_: Exception) {
             null
         }
@@ -366,17 +408,30 @@ object ImageEditorUtils {
             canvas.drawText(overlay.text, cx, cy - (fm.ascent + fm.descent) / 2f, txtPaint)
         }
 
-        // 4. Signature Overlay (bottom-right)
-        page.signatureBitmap?.takeIf { !it.isRecycled }?.let { sig ->
-            val sigW = width * 0.30f
-            val sigH = sigW * (sig.height.toFloat() / sig.width.coerceAtLeast(1))
-            val dst = RectF(
-                width - sigW - width * 0.07f,
-                height - sigH - height * 0.06f,
-                width - width * 0.07f,
-                height - height * 0.06f
-            )
-            canvas.drawBitmap(sig, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        // 4. Signature Overlay (bottom-right) — supports both in-memory Bitmap and persisted (possibly encrypted) signatureFilePath
+        val inMemorySig = page.signatureBitmap?.takeIf { !it.isRecycled }
+        val loadedSig = if (inMemorySig == null && !page.signatureFilePath.isNullOrBlank()) {
+            decodeBoundedBitmap(File(page.signatureFilePath), maxDimension = 900)
+        } else {
+            null
+        }
+        val sig = inMemorySig ?: loadedSig
+        try {
+            if (sig != null && !sig.isRecycled) {
+                val sigW = width * 0.30f
+                val sigH = sigW * (sig.height.toFloat() / sig.width.coerceAtLeast(1))
+                val dst = RectF(
+                    width - sigW - width * 0.07f,
+                    height - sigH - height * 0.06f,
+                    width - width * 0.07f,
+                    height - height * 0.06f
+                )
+                canvas.drawBitmap(sig, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            }
+        } finally {
+            if (loadedSig != null && !loadedSig.isRecycled) {
+                loadedSig.recycle()
+            }
         }
 
         // 5. Diagonal Translucent Watermark
@@ -405,7 +460,8 @@ object ImageEditorUtils {
     }
 
     /**
-     * Renders every edited page one at a time to JPEG files in [outputDir] and recycles each bitmap immediately.
+     * Renders EVERY edited page one at a time to JPEG files in [outputDir] and recycles each bitmap immediately.
+     * Fails completely and cleans up all rendered outputs if [pages] is empty or ANY page fails to render/write.
      */
     fun renderPagesToJpegs(
         pages: List<StudioPageState>,
@@ -413,28 +469,43 @@ object ImageEditorUtils {
         maxDimension: Int = 2000,
         jpegQuality: Int = 90
     ): List<File> {
-        if (!outputDir.exists()) outputDir.mkdirs()
+        if (pages.isEmpty()) {
+            throw IllegalArgumentException("Cannot render empty studio document")
+        }
+        if (!outputDir.exists() && !outputDir.mkdirs()) {
+            throw java.io.IOException("Failed to create studio render directory")
+        }
         val files = mutableListOf<File>()
         try {
             pages.forEachIndexed { idx, page ->
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedException("Studio page rendering interrupted")
+                }
                 val rendered = renderPageBitmap(page, maxDimension = maxDimension, includeAnnotations = true)
-                    ?: throw IllegalStateException("Failed to render studio page ${idx + 1}")
+                    ?: throw java.io.IOException("Failed to render studio page ${idx + 1}")
                 val outFile = File(outputDir, "edited_${idx + 1}_${UUID.randomUUID().toString().take(6)}.jpg")
                 try {
                     FileOutputStream(outFile).use { fos ->
                         if (!rendered.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)) {
-                            throw IllegalStateException("Failed to compress studio page ${idx + 1}")
+                            throw java.io.IOException("Failed to compress studio page ${idx + 1}")
                         }
+                        fos.flush()
+                    }
+                    if (!outFile.isFile || outFile.length() <= 0L) {
+                        throw java.io.IOException("Rendered studio page ${idx + 1} is empty")
                     }
                     files.add(outFile)
                 } finally {
                     rendered.recycle()
                 }
             }
+            if (files.size != pages.size) {
+                throw java.io.IOException("Rendered page count mismatch: expected ${pages.size}, got ${files.size}")
+            }
             return files
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             files.forEach { runCatching { it.delete() } }
-            throw e
+            throw t
         }
     }
 }

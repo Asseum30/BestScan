@@ -212,31 +212,58 @@ class DocumentUseCases(
         true
     }
 
-    suspend fun stageUrisForStudio(uris: List<Uri>, sessionDir: File): OperationResult<List<File>> = runSafely {
+    suspend fun stageUrisForStudio(
+        uris: List<Uri>,
+        sessionDir: File,
+        encryptFiles: Boolean = false
+    ): OperationResult<List<File>> = runSafely {
         withContext(Dispatchers.IO) {
-            if (!sessionDir.exists()) sessionDir.mkdirs()
+            if (uris.isEmpty()) throw IOException("No images provided for studio")
+            if (!sessionDir.exists() && !sessionDir.mkdirs()) {
+                throw IOException("Failed to create studio staging directory")
+            }
             val staged = mutableListOf<File>()
-            uris.forEachIndexed { idx, uri ->
-                val out = File(sessionDir, "src_${idx + 1}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
-                val copied = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        java.io.FileOutputStream(out).use { output -> input.copyTo(output) }
+            try {
+                uris.forEachIndexed { idx, uri ->
+                    val out = File(sessionDir, "src_${idx + 1}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
+                    val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                        java.io.FileOutputStream(out).use { output ->
+                            input.copyTo(output)
+                            output.flush()
+                            runCatching { output.fd.sync() }
+                        }
                         true
                     } ?: false
-                }.getOrDefault(false)
-                if (copied && out.exists() && out.length() > 0L) {
+                    if (!copied || !out.isFile || out.length() <= 0L || !com.bestscan.app.util.ImageEditorUtils.isValidImageFile(out)) {
+                        runCatching { out.delete() }
+                        throw IOException("Failed to stage image ${idx + 1} of ${uris.size}")
+                    }
+                    if (encryptFiles) {
+                        if (!com.bestscan.app.util.DocumentCrypto.encryptFileInPlace(out) ||
+                            !com.bestscan.app.util.DocumentCrypto.isEncrypted(out)
+                        ) {
+                            runCatching { out.delete() }
+                            throw IOException("Failed to encrypt staged image ${idx + 1}")
+                        }
+                    }
                     staged.add(out)
-                } else {
-                    runCatching { out.delete() }
                 }
+                if (staged.size != uris.size) {
+                    throw IOException("Incomplete staging: expected ${uris.size}, got ${staged.size}")
+                }
+                staged
+            } catch (t: Throwable) {
+                staged.forEach { runCatching { it.delete() } }
+                throw t
             }
-            if (staged.isEmpty()) throw IOException("No valid images staged for studio")
-            staged
         }
     }
 
     suspend fun stagePdfForStudio(doc: ScannedDocument, sessionDir: File): OperationResult<List<File>> = runSafely {
         withContext(Dispatchers.IO) {
+            if (!sessionDir.exists() && !sessionDir.mkdirs()) {
+                throw IOException("Failed to create studio PDF staging directory")
+            }
             val images = PdfTools.renderPdfPagesToTempImages(
                 context = context,
                 pdfFile = File(doc.pdfPath),
@@ -245,7 +272,22 @@ class DocumentUseCases(
                 jpegQuality = 90
             )
             if (images.isEmpty()) throw IOException("Failed to render pages for studio")
-            images.map { it.file }
+            val files = images.map { it.file }
+            if (doc.isLocked) {
+                try {
+                    files.forEach { file ->
+                        if (!com.bestscan.app.util.DocumentCrypto.encryptFileInPlace(file) ||
+                            !com.bestscan.app.util.DocumentCrypto.isEncrypted(file)
+                        ) {
+                            throw IOException("Failed to encrypt staged studio preview")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    files.forEach { runCatching { it.delete() } }
+                    throw t
+                }
+            }
+            files
         }
     }
 
@@ -256,12 +298,16 @@ class DocumentUseCases(
         applyTimestamp: Boolean
     ): OperationResult<ScannedDocument> = runSafely {
         withContext(Dispatchers.IO) {
+            if (pages.isEmpty()) throw IOException("Cannot save empty studio document")
             val outDir = File(
                 com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(context),
                 "render_${java.util.UUID.randomUUID().toString().take(8)}"
             )
             try {
                 val jpegs = com.bestscan.app.util.ImageEditorUtils.renderPagesToJpegs(pages, outDir)
+                if (jpegs.size != pages.size) {
+                    throw IOException("Incomplete studio render: expected ${pages.size}, got ${jpegs.size}")
+                }
                 repository.saveDocumentFromImageFiles(title, jpegs, scanMode, applyTimestamp)
                     ?: throw IOException("Failed to save studio document")
             } finally {
@@ -273,20 +319,19 @@ class DocumentUseCases(
     suspend fun saveStudioEditedDocument(
         sourceDoc: ScannedDocument,
         pages: List<com.bestscan.app.util.StudioPageState>,
-        newName: String
+        newName: String,
+        expectedSourcePdfPath: String? = null,
+        expectedSourcePageCount: Int? = null
     ): OperationResult<ScannedDocument> = runSafely {
         withContext(Dispatchers.IO) {
-            val outDir = File(
-                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(context),
-                "render_${java.util.UUID.randomUUID().toString().take(8)}"
-            )
-            try {
-                val jpegs = com.bestscan.app.util.ImageEditorUtils.renderPagesToJpegs(pages, outDir)
-                repository.replaceDocumentFromImageFiles(sourceDoc, jpegs, newName)
-                    ?: throw IOException("Failed to save edited studio document")
-            } finally {
-                runCatching { outDir.deleteRecursively() }
-            }
+            if (pages.isEmpty()) throw IOException("Cannot save empty studio document")
+            repository.replaceDocumentFromStudioPages(
+                sourceDoc = sourceDoc,
+                pages = pages,
+                newName = newName,
+                expectedSourcePdfPath = expectedSourcePdfPath,
+                expectedSourcePageCount = expectedSourcePageCount
+            ) ?: throw IOException("Failed to save edited studio document")
         }
     }
 

@@ -90,15 +90,42 @@ object PdfTools {
                         try {
                             Canvas(bitmap).drawColor(Color.WHITE)
                             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            FileOutputStream(outputThumbFile).use { out ->
-                                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                            val ok = FileOutputStream(outputThumbFile).use { out ->
+                                val compressed = bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                                out.flush()
+                                compressed
                             }
-                            true
+                            if (!ok || outputThumbFile.length() <= 0L) {
+                                runCatching { outputThumbFile.delete() }
+                                false
+                            } else {
+                                true
+                            }
                         } finally {
                             bitmap.recycle()
                         }
                     }
                 }
+            }
+        } catch (_: Exception) {
+            runCatching { outputThumbFile.delete() }
+            false
+        }
+    }
+
+    /**
+     * Verifies that [pdfFile] exists, opens cleanly via PdfBox, and contains exactly
+     * [expectedPageCount] readable pages (> 0).
+     */
+    fun verifyPdfIntegrity(pdfFile: File, expectedPageCount: Int): Boolean {
+        if (expectedPageCount <= 0 || !pdfFile.isFile || pdfFile.length() <= 0L) return false
+        return try {
+            PDDocument.load(pdfFile).use { doc ->
+                if (doc.numberOfPages != expectedPageCount) return false
+                for (i in 0 until expectedPageCount) {
+                    if (doc.getPage(i) == null) return false
+                }
+                true
             }
         } catch (_: Exception) {
             false
@@ -287,46 +314,166 @@ object PdfTools {
         }
     }
 
+    private fun addImagePageToPdDocumentWithBox(
+        pdDoc: PDDocument,
+        bitmap: Bitmap,
+        pageRect: PDRectangle = A4_RECT,
+        timestampOverlay: Bitmap? = null
+    ) {
+        val page = PDPage(pageRect)
+        pdDoc.addPage(page)
+        val pdImage = JPEGFactory.createFromImage(pdDoc, bitmap, 0.90f)
+        val margin = if (pageRect === A4_RECT) 20f else 0f
+        val availW = (pageRect.width - margin * 2f).coerceAtLeast(1f)
+        val availH = (pageRect.height - margin * 2f).coerceAtLeast(1f)
+        val scale = min(availW / bitmap.width.toFloat(), availH / bitmap.height.toFloat())
+        val drawW = bitmap.width * scale
+        val drawH = bitmap.height * scale
+        val x = pageRect.lowerLeftX + (pageRect.width - drawW) / 2f
+        val y = pageRect.lowerLeftY + (pageRect.height - drawH) / 2f
+
+        PDPageContentStream(pdDoc, page).use { cs ->
+            cs.drawImage(pdImage, x, y, drawW, drawH)
+            if (timestampOverlay != null) {
+                val tsImg = LosslessFactory.createFromImage(pdDoc, timestampOverlay)
+                val tsW = 160f
+                val tsH = tsW * (timestampOverlay.height.toFloat() / timestampOverlay.width.coerceAtLeast(1))
+                cs.drawImage(tsImg, pageRect.upperRightX - tsW - 18f, pageRect.lowerLeftY + 16f, tsW, tsH)
+            }
+        }
+    }
+
+    /**
+     * Converts [imageFiles] into a PDF. When [requireAllPages] is true (default for Studio),
+     * ANY failed decode/encode aborts completely, deletes [outputPdf], and never returns partial success.
+     */
     fun createPdfFromImageFiles(
         imageFiles: List<File>,
         outputPdf: File,
-        addTimestamp: Boolean = false
+        addTimestamp: Boolean = false,
+        requireAllPages: Boolean = true
     ): PageBatchOutcome {
         if (imageFiles.isEmpty()) return PageBatchOutcome(0, 0, 0)
         var pageCount = 0
         var failedCount = 0
         val tsBitmap = if (addTimestamp) createTimestampBitmap(formatDate(System.currentTimeMillis())) else null
         val pdDoc = PDDocument()
+        var saved = false
         try {
-            imageFiles.forEach { file ->
+            for (file in imageFiles) {
                 val bmp = decodeScaledBitmapFromFile(file, maxDim = 2200)
                 if (bmp == null) {
                     failedCount++
-                    return@forEach
+                    if (requireAllPages) break
+                    continue
                 }
                 try {
                     addImagePageToPdDocument(pdDoc, bmp, tsBitmap)
                     pageCount++
                 } catch (_: Exception) {
                     failedCount++
+                    if (requireAllPages) break
                 } finally {
                     bmp.recycle()
                 }
             }
-            if (pageCount > 0) {
+            val strictOk = !requireAllPages || (failedCount == 0 && pageCount == imageFiles.size)
+            if (pageCount > 0 && strictOk) {
                 pdDoc.save(outputPdf)
+                saved = true
             } else {
                 runCatching { outputPdf.delete() }
+                return PageBatchOutcome(
+                    totalPages = 0,
+                    succeededCount = 0,
+                    failedCount = failedCount.coerceAtLeast(imageFiles.size - pageCount)
+                )
             }
-            return PageBatchOutcome(
-                totalPages = pageCount,
-                succeededCount = pageCount,
-                failedCount = failedCount
-            )
+        } catch (t: Throwable) {
+            runCatching { outputPdf.delete() }
+            throw t
         } finally {
             pdDoc.close()
             tsBitmap?.recycle()
         }
+
+        if (saved && !verifyPdfIntegrity(outputPdf, pageCount)) {
+            runCatching { outputPdf.delete() }
+            return PageBatchOutcome(totalPages = 0, succeededCount = 0, failedCount = imageFiles.size)
+        }
+        return PageBatchOutcome(
+            totalPages = pageCount,
+            succeededCount = pageCount,
+            failedCount = failedCount
+        )
+    }
+
+    /**
+     * Builds an updated PDF from [sourcePdf] and [pages] in exact order:
+     * - Unchanged pages (`sourcePageIndex != null && !hasVisualEdits`) are imported directly via
+     *   PdfBox `importPage(...)`, preserving searchable/selectable text, vectors, links, and geometry.
+     * - Only visually edited or newly added pages are rendered and embedded as crisp images.
+     * - Fails completely and deletes [outputPdf] if [pages] is empty or ANY page fails.
+     */
+    fun buildEditedPdfPreservingSourcePages(
+        sourcePdf: File,
+        pages: List<StudioPageState>,
+        outputPdf: File
+    ): PageBatchOutcome {
+        if (pages.isEmpty() || !sourcePdf.isFile) {
+            return PageBatchOutcome(0, 0, pages.size)
+        }
+        var written = 0
+        try {
+            PDDocument.load(sourcePdf).use { srcDoc ->
+                val srcTotal = srcDoc.numberOfPages
+                if (srcTotal <= 0) return PageBatchOutcome(0, 0, pages.size)
+                PDDocument().use { destDoc ->
+                    for (page in pages) {
+                        val srcIdx = page.sourcePageIndex
+                        if (srcIdx != null && !page.hasVisualEdits) {
+                            if (srcIdx !in 0 until srcTotal) {
+                                throw java.io.IOException("Source page index out of bounds: $srcIdx")
+                            }
+                            destDoc.importPage(srcDoc.getPage(srcIdx))
+                            written++
+                        } else {
+                            val bmp = ImageEditorUtils.renderPageBitmap(
+                                page = page,
+                                maxDimension = 2000,
+                                includeAnnotations = true
+                            ) ?: throw java.io.IOException("Failed to render edited page ${written + 1}")
+                            try {
+                                val targetRect = if (srcIdx != null && srcIdx in 0 until srcTotal) {
+                                    val srcPage = srcDoc.getPage(srcIdx)
+                                    val box = srcPage.cropBox ?: srcPage.mediaBox ?: A4_RECT
+                                    PDRectangle(box.lowerLeftX, box.lowerLeftY, box.width, box.height)
+                                } else {
+                                    A4_RECT
+                                }
+                                addImagePageToPdDocumentWithBox(destDoc, bmp, targetRect, null)
+                                written++
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                    if (written != pages.size || destDoc.numberOfPages != pages.size) {
+                        throw java.io.IOException("Edited PDF page count mismatch: expected ${pages.size}, got $written")
+                    }
+                    destDoc.save(outputPdf)
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { outputPdf.delete() }
+            throw t
+        }
+
+        if (!verifyPdfIntegrity(outputPdf, pages.size)) {
+            runCatching { outputPdf.delete() }
+            return PageBatchOutcome(0, 0, pages.size)
+        }
+        return PageBatchOutcome(totalPages = written, succeededCount = written, failedCount = 0)
     }
 
     fun renderPdfPagesToTempImages(
