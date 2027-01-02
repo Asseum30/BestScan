@@ -1,6 +1,8 @@
 package com.bestscan.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -19,6 +21,7 @@ import com.bestscan.app.BestScanAppHost
 import com.bestscan.app.data.DocumentRepository
 import com.bestscan.app.data.PinUpdateResult
 import com.bestscan.app.data.PreferencesManager
+import com.bestscan.app.data.StudioDraftStore
 import com.bestscan.app.i18n.AppLanguage
 import com.bestscan.app.i18n.AppLanguagePreference
 import com.bestscan.app.i18n.stringsFor
@@ -29,10 +32,12 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileOutputStream
@@ -40,34 +45,48 @@ import java.util.UUID
 
 /**
  * End-to-end Compose UI test verifying:
+ * - Isolated per-test storage roots & preferences (never touches real `filesDir/documents`,
+ *   `filesDir/studio_drafts`, or real user SharedPreferences).
  * - Rotation preserves active Studio edits via ViewModel state.
  * - Backgrounding a locked editing session hides protected content immediately and prompts PIN.
  * - Cancelling PIN hides the draft securely without discarding edits, without looping PIN prompts,
  *   and without leaking the locked document title.
+ * - Discarding a paused locked draft from the Home card requires confirmation without displaying
+ *   protected data, preserves the draft when cancelled, and removes it when confirmed.
  * - Resuming prompts PIN again; wrong PIN keeps draft hidden; correct PIN restores all edits intact.
  */
 @RunWith(AndroidJUnit4::class)
 class StudioLifecycleAndPinAndroidTest {
 
     @get:Rule
+    val tmp = TemporaryFolder()
+
+    @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
 
     private lateinit var app: Application
-    private lateinit var docsDir: File
+    private lateinit var isolatedContext: Context
+    private lateinit var isolatedRoot: File
     private lateinit var draftsDir: File
     private lateinit var sampleImg: File
+    private lateinit var prefsName: String
 
     @Before
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
         PDFBoxResourceLoader.init(app)
-        docsDir = File(app.filesDir, "documents")
-        draftsDir = File(app.filesDir, "studio_drafts")
-        docsDir.deleteRecursively()
-        draftsDir.deleteRecursively()
-        PreferencesManager(app).setLanguagePreference(AppLanguagePreference.Manual(AppLanguage.EN))
+        isolatedRoot = tmp.newFolder("isolated_lifecycle_files")
+        File(isolatedRoot, "documents").mkdirs()
+        draftsDir = File(isolatedRoot, "studio_drafts").apply { mkdirs() }
+        prefsName = "test_studio_lifecycle_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        isolatedContext = object : ContextWrapper(app) {
+            override fun getFilesDir(): File = isolatedRoot
+            override fun getCacheDir(): File = File(isolatedRoot, "cache").apply { mkdirs() }
+        }
+        PreferencesManager(app, prefsName, syncSystemPerAppLocale = false)
+            .setLanguagePreference(AppLanguagePreference.Manual(AppLanguage.EN))
 
-        sampleImg = File(app.cacheDir, "locked_studio_${UUID.randomUUID().toString().take(6)}.jpg")
+        sampleImg = File(tmp.root, "locked_studio_${UUID.randomUUID().toString().take(6)}.jpg")
         val bmp = Bitmap.createBitmap(400, 560, Bitmap.Config.ARGB_8888)
         Canvas(bmp).apply {
             drawColor(Color.WHITE)
@@ -79,20 +98,24 @@ class StudioLifecycleAndPinAndroidTest {
 
     @After
     fun tearDown() {
-        sampleImg.delete()
-        docsDir.deleteRecursively()
-        draftsDir.deleteRecursively()
+        app.deleteSharedPreferences(prefsName)
     }
 
     @Test
-    fun lockedStudio_rotationBackgroundCancelWrongAndCorrectPin_preservesEditsAndPrivacy() {
-        val repo = DocumentRepository(app)
+    fun lockedStudio_rotationBackgroundCancelWrongCorrectPinAndDiscardConfirm_preservesEditsAndPrivacy() {
+        val repo = DocumentRepository(isolatedContext)
         val lockedDoc = runBlocking {
             val created = repo.saveDocumentFromImageFiles("VaultContract", listOf(sampleImg), "PDF", false)!!
             assertTrue(repo.updateDocumentPin(created.id, "1234") is PinUpdateResult.Success)
             repo.loadDocuments().first { it.id == created.id }
         }
-        val vm = BestScanViewModel(app, SavedStateHandle(), repo)
+        val vm = BestScanViewModel(
+            application = app,
+            savedStateHandle = SavedStateHandle(),
+            repository = repo,
+            prefs = PreferencesManager(app, prefsName, syncSystemPerAppLocale = false),
+            studioDraftStore = StudioDraftStore(draftsDir)
+        )
         val strings = stringsFor(AppLanguage.EN)
 
         composeRule.setContent {
@@ -159,7 +182,23 @@ class StudioLifecycleAndPinAndroidTest {
         assertNotNull("Draft must still be preserved in ViewModel after PIN cancel", vm.uiState.value.studioSession)
         assertEquals(90, vm.uiState.value.studioSession!!.pages[0].rotationDegrees)
 
-        // 4. Tap Resume -> PIN dialog appears -> enter WRONG PIN first -> stays locked
+        // 4. Tap Discard on the Home card -> confirmation dialog appears WITHOUT displaying protected title!
+        composeRule.onNodeWithText(strings.studioDiscard).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(strings.studioDiscardTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(strings.studioDiscardEditBody).assertIsDisplayed()
+        assertEquals(
+            "Discard confirmation dialog must NOT display protected document title",
+            0,
+            composeRule.onAllNodesWithText(secretEditedTitle).fetchSemanticsNodes().size
+        )
+        // Cancel discard -> draft stays preserved!
+        composeRule.onNodeWithText(strings.studioContinueEditing).performClick()
+        composeRule.waitForIdle()
+        assertNotNull("Cancelling discard must keep paused locked draft intact", vm.uiState.value.studioSession)
+        composeRule.onNodeWithText(strings.studioLockedDraftTitle).assertIsDisplayed()
+
+        // 5. Tap Resume -> PIN dialog appears -> enter WRONG PIN first -> stays locked
         composeRule.onNodeWithText(strings.studioResumeDraft).performClick()
         composeRule.waitUntil(5_000L) {
             composeRule.onAllNodesWithText(strings.pinEnterTitle).fetchSemanticsNodes().isNotEmpty()
@@ -171,7 +210,7 @@ class StudioLifecycleAndPinAndroidTest {
         }
         assertEquals(0, composeRule.onAllNodesWithText(secretEditedTitle).fetchSemanticsNodes().size)
 
-        // 5. Enter CORRECT PIN -> Studio immediately restores with ALL edits intact!
+        // 6. Enter CORRECT PIN -> Studio immediately restores with ALL edits intact!
         composeRule.onNodeWithText(strings.cancel).performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText(strings.studioResumeDraft).performClick()
@@ -185,5 +224,23 @@ class StudioLifecycleAndPinAndroidTest {
         }
         composeRule.onNodeWithText(secretEditedTitle).assertIsDisplayed()
         assertEquals(90, vm.uiState.value.studioSession!!.pages[0].rotationDegrees)
+
+        // 7. Pause again and CONFIRM discard from Home card -> removes draft cleanly
+        composeRule.runOnUiThread {
+            vm.onAppBackground(isChangingConfigurations = false)
+            vm.onAppForeground()
+        }
+        composeRule.waitUntil(5_000L) {
+            composeRule.onAllNodesWithText(strings.pinEnterTitle).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText(strings.cancel).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(strings.studioDiscard).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(strings.studioDiscardTitle).assertIsDisplayed()
+        // Confirm button inside dialog is the second node with text strings.studioDiscard
+        composeRule.onAllNodesWithText(strings.studioDiscard)[1].performClick()
+        composeRule.waitUntil(5_000L) { vm.uiState.value.studioSession == null }
+        assertNull(vm.uiState.value.studioSession)
     }
 }

@@ -2,6 +2,7 @@ package com.bestscan.app.data
 
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -15,7 +16,6 @@ import com.bestscan.app.domain.OperationErrorKind
 import com.bestscan.app.domain.OperationResult
 import com.bestscan.app.util.DocumentCrypto
 import com.bestscan.app.util.DrawStroke
-import com.bestscan.app.util.PinManager
 import com.bestscan.app.util.ScanFilter
 import com.bestscan.app.util.StudioPageState
 import com.bestscan.app.viewmodel.BestScanViewModel
@@ -27,6 +27,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -37,7 +38,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileOutputStream
@@ -45,42 +48,67 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Real-device/emulator Android instrumentation tests for Studio data integrity,
- * partial-save prevention, digital PDF preservation, process-death draft recovery,
- * and safe non-destructive Retake (tested on API 24 and API 34).
+ * partial-save prevention, digital PDF preservation, cold-restart draft recovery,
+ * retry-safe commit idempotency, draft persistence failure recovery, and safe Retake.
+ *
+ * Strictly uses an isolated [TemporaryFolder] root and per-test SharedPreferences so
+ * real application `filesDir/documents`, `filesDir/studio_drafts`, and user preferences
+ * are NEVER touched or deleted.
  */
 @RunWith(AndroidJUnit4::class)
 class StudioIntegrityAndFidelityAndroidTest {
 
+    @get:Rule
+    val tmp = TemporaryFolder()
+
     private lateinit var app: Application
-    private lateinit var context: Context
+    private lateinit var isolatedContext: Context
+    private lateinit var isolatedRoot: File
     private lateinit var docsDir: File
     private lateinit var draftsDir: File
     private lateinit var fixtureDir: File
+    private lateinit var prefsName: String
 
     @Before
     fun setUp() {
         app = ApplicationProvider.getApplicationContext()
-        context = app
-        PDFBoxResourceLoader.init(context)
-        docsDir = File(context.filesDir, "documents")
-        draftsDir = File(context.filesDir, "studio_drafts")
-        fixtureDir = File(context.cacheDir, "studio_test_fixtures_${UUID.randomUUID().toString().take(8)}").apply {
-            mkdirs()
+        PDFBoxResourceLoader.init(app)
+        isolatedRoot = tmp.newFolder("isolated_app_files")
+        docsDir = File(isolatedRoot, "documents").apply { mkdirs() }
+        draftsDir = File(isolatedRoot, "studio_drafts").apply { mkdirs() }
+        fixtureDir = tmp.newFolder("fixtures")
+        prefsName = "test_studio_integrity_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        isolatedContext = object : ContextWrapper(app) {
+            override fun getFilesDir(): File = isolatedRoot
+            override fun getCacheDir(): File = File(isolatedRoot, "cache").apply { mkdirs() }
         }
-        docsDir.deleteRecursively()
-        draftsDir.deleteRecursively()
     }
 
     @After
     fun tearDown() {
-        fixtureDir.deleteRecursively()
-        docsDir.deleteRecursively()
-        draftsDir.deleteRecursively()
+        app.deleteSharedPreferences(prefsName)
     }
+
+    private fun newIsolatedRepo(): DocumentRepository = DocumentRepository(isolatedContext)
+
+    private fun newIsolatedPrefs(): PreferencesManager =
+        PreferencesManager(app, prefsName, syncSystemPerAppLocale = false)
+
+    private fun newIsolatedViewModel(
+        repo: DocumentRepository = newIsolatedRepo(),
+        draftStore: StudioDraftStore = StudioDraftStore(draftsDir)
+    ): BestScanViewModel = BestScanViewModel(
+        application = app,
+        savedStateHandle = SavedStateHandle(),
+        repository = repo,
+        prefs = newIsolatedPrefs(),
+        studioDraftStore = draftStore
+    )
 
     private fun createValidJpeg(name: String, label: String, color: Int = Color.BLUE): File {
         val out = File(fixtureDir, name)
@@ -137,13 +165,14 @@ class StudioIntegrityAndFidelityAndroidTest {
 
     @Test
     fun partialMalformedJpeg_abortsReplacementWithoutDataLoss_andDeliberateDeleteSucceeds_unlockedAndLocked() = runBlocking {
-        val repo = DocumentRepository(context)
         val jpg1 = createValidJpeg("p1.jpg", "Page 1")
         val jpg2 = createValidJpeg("p2.jpg", "Page 2")
         val badJpg = createMalformedJpeg("bad.jpg")
 
         for (locked in listOf(false, true)) {
             docsDir.deleteRecursively()
+            docsDir.mkdirs()
+            val repo = newIsolatedRepo()
             val baseline = repo.saveDocumentFromImageFiles("TwoPageDoc", listOf(jpg1, jpg2), "PDF", false)
             assertNotNull(baseline)
             val targetDoc = if (locked) {
@@ -191,8 +220,8 @@ class StudioIntegrityAndFidelityAndroidTest {
 
     @Test
     fun injectedIoExceptionAfterOutputCreation_cleansOrphanAndClassifiesLowStorage() = runBlocking {
-        val repo = DocumentRepository(context)
-        val useCases = DocumentUseCases(context, repo)
+        val repo = newIsolatedRepo()
+        val useCases = DocumentUseCases(isolatedContext, repo)
         val jpg1 = createValidJpeg("io_p1.jpg", "IO 1")
         val jpg2 = createValidJpeg("io_p2.jpg", "IO 2")
 
@@ -231,8 +260,8 @@ class StudioIntegrityAndFidelityAndroidTest {
 
     @Test
     fun stageUrisForStudio_partialMalformedInput_abortsAndCleansUpAllStagedFiles() = runBlocking {
-        val repo = DocumentRepository(context)
-        val useCases = DocumentUseCases(context, repo)
+        val repo = newIsolatedRepo()
+        val useCases = DocumentUseCases(isolatedContext, repo)
         val good = createValidJpeg("stage_good.jpg", "Good")
         val bad = createMalformedJpeg("stage_bad.jpg")
         val stageDir = File(fixtureDir, "stage_partial")
@@ -245,11 +274,11 @@ class StudioIntegrityAndFidelityAndroidTest {
 
     @Test
     fun twoPageDigitalPdf_noOpRenameAndSinglePageEdit_preservesSearchableTextAndGeometry_unlockedAndLocked() = runBlocking {
-        val repo = DocumentRepository(context)
-        val useCases = DocumentUseCases(context, repo)
-
         for (locked in listOf(false, true)) {
             docsDir.deleteRecursively()
+            docsDir.mkdirs()
+            val repo = newIsolatedRepo()
+            val useCases = DocumentUseCases(isolatedContext, repo)
             val digitalPdf = createTwoPageSearchableDigitalPdf("digital_${locked}.pdf")
             val imported = repo.importPdfFile(Uri.fromFile(digitalPdf), "DigitalContract")!!
             val doc = if (locked) {
@@ -302,7 +331,7 @@ class StudioIntegrityAndFidelityAndroidTest {
             }
 
             // Verify unchanged Page 1 still has searchable digital text AND exact 612x792 geometry!
-            val (readableOut, isTemp) = DocumentCrypto.prepareReadableFile(context, File(editedRes.pdfPath), "pdf")
+            val (readableOut, isTemp) = DocumentCrypto.prepareReadableFile(isolatedContext, File(editedRes.pdfPath), "pdf")
             try {
                 PDDocument.load(readableOut).use { outDoc ->
                     assertEquals(2, outDoc.numberOfPages)
@@ -327,14 +356,14 @@ class StudioIntegrityAndFidelityAndroidTest {
     }
 
     @Test
-    fun processDeathColdRestart_recoversStagedScanDraftWithoutDuplicatesAndCleansUpAfterCommitAndDiscard() = runBlocking {
+    fun coldViewModelRestart_recoversStagedScanDraftWithoutDuplicatesAndCleansUpAfterCommitAndDiscard() = runBlocking {
         val jpg1 = createValidJpeg("pd_p1.jpg", "Scan 1")
         val jpg2 = createValidJpeg("pd_p2.jpg", "Scan 2")
         val origBytes1 = jpg1.readBytes()
         val origBytes2 = jpg2.readBytes()
 
-        // 1. First process/ViewModel stages a 2-page scan and edits Page 1
-        val vm1 = BestScanViewModel(app, SavedStateHandle())
+        // 1. First ViewModel stages a 2-page scan and edits Page 1 (auto-persisted without calling flush!)
+        val vm1 = newIsolatedViewModel()
         waitUntil { vm1.uiState.value.libraryLoaded }
         vm1.pendingScanMode = ScanModeRequest.DOCUMENT
         vm1.handleScanResult(
@@ -355,15 +384,16 @@ class StudioIntegrityAndFidelityAndroidTest {
             )
         }
         vm1.selectStudioPage(1)
-        vm1.flushPendingDraftPersistence()
+        // Wait purely for automatic background durability acknowledgement (no explicit flush call!)
+        waitUntil { vm1.uiState.value.studioSession?.draftDurablyPersisted == true }
         assertEquals("No library document should exist before explicit Save", 0, vm1.repository.loadDocuments().size)
 
-        // 2. Simulate genuine cold relaunch (brand-new ViewModel + empty SavedStateHandle — zero in-memory state!)
-        val vm2 = BestScanViewModel(app, SavedStateHandle())
+        // 2. Simulate cold ViewModel relaunch (brand-new ViewModel + empty SavedStateHandle)
+        val vm2 = newIsolatedViewModel()
         waitUntil { vm2.uiState.value.libraryLoaded && vm2.uiState.value.studioSession != null }
 
         val recovered = vm2.uiState.value.studioSession
-        assertNotNull("Durable draft must survive cold restart / process death", recovered)
+        assertNotNull("Durable draft must survive cold restart", recovered)
         assertEquals("ProcessDeathDoc", recovered!!.currentTitle)
         assertEquals(2, recovered.pages.size)
         assertEquals(1, recovered.selectedPageIndex)
@@ -389,7 +419,7 @@ class StudioIntegrityAndFidelityAndroidTest {
         assertEquals(2, savedDocRef.get()!!.pageCount)
 
         // 4. Third cold relaunch must NEVER resurrect the already-committed draft
-        val vm3 = BestScanViewModel(app, SavedStateHandle())
+        val vm3 = newIsolatedViewModel()
         waitUntil { vm3.uiState.value.libraryLoaded }
         delay(250L)
         assertNull("Committed draft must never resurrect on restart", vm3.uiState.value.studioSession)
@@ -399,12 +429,152 @@ class StudioIntegrityAndFidelityAndroidTest {
         vm3.handleScanResult(null, 1, listOf(Uri.fromFile(jpg1)), { _, _, _ -> }, {})
         waitUntil { vm3.uiState.value.studioSession != null }
         vm3.cancelStudioSession()
-        vm3.flushPendingDraftPersistence()
+        assertTrue(vm3.flushPendingDraftPersistence())
 
-        val vm4 = BestScanViewModel(app, SavedStateHandle())
+        val vm4 = newIsolatedViewModel()
         waitUntil { vm4.uiState.value.libraryLoaded }
         delay(250L)
         assertNull("Explicitly discarded draft must never resurrect on restart", vm4.uiState.value.studioSession)
+    }
+
+    @Test
+    fun interruptedCommitBeforeDraftCleanup_reconcilesWithoutDuplicateOnRestartAndRetry() = runBlocking {
+        val jpg1 = createValidJpeg("idem_1.jpg", "Idem 1")
+        val jpg2 = createValidJpeg("idem_2.jpg", "Idem 2")
+
+        val vm1 = newIsolatedViewModel()
+        waitUntil { vm1.uiState.value.libraryLoaded }
+        vm1.pendingScanMode = ScanModeRequest.DOCUMENT
+        vm1.handleScanResult(null, 2, listOf(Uri.fromFile(jpg1), Uri.fromFile(jpg2)), { _, _, _ -> }, {})
+        waitUntil { vm1.uiState.value.studioSession != null }
+        vm1.updateStudioTitle("Invoice Final")
+        waitUntil { vm1.uiState.value.studioSession?.draftDurablyPersisted == true }
+
+        val session = vm1.uiState.value.studioSession!!
+        val sessionId = session.sessionId
+
+        // Simulate abrupt termination AFTER committing to the library and BEFORE clearing the Studio draft!
+        val interruptedLatch = CountDownLatch(1)
+        vm1.onBeforeStudioDraftCleanupForTest = {
+            interruptedLatch.countDown()
+            throw CancellationException("Simulated crash after commit before draft cleanup")
+        }
+        vm1.completeStudioSession(
+            shareAfterSave = false,
+            onSaved = { _, _ -> },
+            onError = {}
+        )
+        assertTrue("Simulated interruption should trigger right after commit", interruptedLatch.await(15, TimeUnit.SECONDS))
+        waitUntil { !vm1.uiState.value.isStudioSaving }
+
+        val committedDocs = vm1.repository.loadDocuments()
+        assertEquals("Exactly 1 document must be committed", 1, committedDocs.size)
+        val committedDoc = committedDocs.single()
+        assertEquals(sessionId, committedDoc.studioSessionId)
+        assertTrue("Draft manifest is still on disk before reconciliation", StudioDraftStore(draftsDir).hasPendingManifest())
+
+        // 1. Retrying the completed save with the same studioSessionId MUST NOT create a duplicate!
+        val retryResult = DocumentUseCases(isolatedContext, newIsolatedRepo()).saveStudioNewDocument(
+            pages = session.pages,
+            title = session.currentTitle,
+            scanMode = session.scanMode,
+            applyTimestamp = session.applyTimestamp,
+            studioSessionId = sessionId
+        )
+        assertTrue(retryResult is OperationResult.Success)
+        assertEquals(committedDoc.id, (retryResult as OperationResult.Success).value.id)
+        assertEquals("Retrying completed save must NEVER duplicate entry", 1, newIsolatedRepo().loadDocuments().size)
+
+        // 2. Cold restart reconciles the interrupted commit and retires the draft without resurrecting Studio!
+        val vm2 = newIsolatedViewModel()
+        waitUntil { vm2.uiState.value.libraryLoaded }
+        delay(250L)
+        assertNull("Already-committed draft must be retired on startup and never reappear", vm2.uiState.value.studioSession)
+        assertFalse("Draft manifest must be removed by startup reconciliation", StudioDraftStore(draftsDir).hasPendingManifest())
+        assertEquals(1, vm2.repository.loadDocuments().size)
+    }
+
+    @Test
+    fun draftPersistenceFailure_keepsLastKnownGoodStateSurfacesErrorAllowsRetryAndProtectsHiddenLockedDraft() = runBlocking {
+        val jpg1 = createValidJpeg("persist_1.jpg", "Persist 1")
+        val jpg2 = createValidJpeg("persist_2.jpg", "Persist 2")
+
+        val failPlainWrites = AtomicBoolean(false)
+        val defaultStore = StudioDraftStore(draftsDir)
+        val faultStore = StudioDraftStore(
+            draftsRoot = draftsDir,
+            crypto = DocumentCrypto,
+            decryptBytesFn = DocumentCrypto::decryptToBytes,
+            writeEncryptedBytesFn = DocumentCrypto::writeEncryptedBytes,
+            writePlainBytesFn = { file, bytes ->
+                if (failPlainWrites.get()) false else defaultStore.writePlainAtomic(file, bytes)
+            }
+        )
+
+        val vm = newIsolatedViewModel(draftStore = faultStore)
+        waitUntil { vm.uiState.value.libraryLoaded }
+        vm.pendingScanMode = ScanModeRequest.DOCUMENT
+        vm.handleScanResult(null, 1, listOf(Uri.fromFile(jpg1)), { _, _, _ -> }, {})
+        waitUntil { vm.uiState.value.studioSession != null }
+        vm.updateStudioTitle("CommittedV1")
+        waitUntil { vm.uiState.value.studioSession?.draftDurablyPersisted == true }
+
+        // Inject manifest write failure on autosave -> must NOT acknowledge durability, must surface error & keep V1 on disk
+        failPlainWrites.set(true)
+        vm.updateStudioTitle("UnsavedV2")
+        waitUntil { vm.uiState.value.studioSession?.isDraftPersistenceError == true }
+        val failedState = vm.uiState.value.studioSession!!
+        assertFalse("Durability must NOT be acknowledged when saveManifest fails", failedState.draftDurablyPersisted)
+        assertEquals(OperationErrorKind.DRAFT_PERSIST_FAILED, failedState.errorKind)
+        assertTrue("Staged page must remain intact on disk", failedState.pages.single().sourceFile.isFile)
+        assertEquals(
+            "Last known good manifest (CommittedV1) must remain intact on disk",
+            "CommittedV1",
+            defaultStore.reconcileAndLoadDraft(emptyList())?.currentTitle
+        )
+        assertFalse("Explicit flush must return false while write fails", vm.flushPendingDraftPersistence())
+
+        // Recover storage and retry -> succeeds and clears error!
+        failPlainWrites.set(false)
+        vm.retryStudioDraftPersistence()
+        waitUntil { vm.uiState.value.studioSession?.draftDurablyPersisted == true }
+        assertNull(vm.uiState.value.studioSession?.errorKind)
+        assertFalse(vm.uiState.value.studioSession!!.isDraftPersistenceError)
+        assertEquals("UnsavedV2", defaultStore.reconcileAndLoadDraft(emptyList())?.currentTitle)
+        vm.cancelStudioSession()
+        assertTrue(vm.flushPendingDraftPersistence())
+
+        // Prevent silent replacement of a hidden locked draft!
+        val repo = vm.repository
+        val lockedDoc = repo.saveDocumentFromImageFiles("VaultDoc", listOf(jpg1), "PDF", false)!!
+        assertTrue(repo.updateDocumentPin(lockedDoc.id, "1234") is PinUpdateResult.Success)
+        val reloadedLocked = repo.loadDocuments().first { it.id == lockedDoc.id }
+        vm.refreshLibrary()
+        waitUntil { vm.uiState.value.documents.any { it.id == reloadedLocked.id && it.isLocked } }
+        vm.markUnlockedForSession(reloadedLocked.id)
+        vm.openDocumentInStudio(reloadedLocked) {}
+        waitUntil { vm.uiState.value.studioSession?.isLockedSource == true }
+        val lockedSessionId = vm.uiState.value.studioSession!!.sessionId
+        val lockedDir = vm.uiState.value.studioSession!!.sessionDir
+        vm.hideLockedStudioDraft()
+        assertTrue(vm.uiState.value.studioLockedHidden)
+
+        // Attempt to start a new scan while locked draft is paused -> MUST be blocked without touching locked draft!
+        val blockedErr = AtomicReference<OperationErrorKind?>(null)
+        val errLatch = CountDownLatch(1)
+        vm.pendingScanMode = ScanModeRequest.DOCUMENT
+        vm.handleScanResult(
+            pdfUri = null,
+            pdfPageCount = 1,
+            pageImageUris = listOf(Uri.fromFile(jpg2)),
+            onSuccess = { _, _, _ -> errLatch.countDown() },
+            onError = { blockedErr.set(it); errLatch.countDown() }
+        )
+        assertTrue(errLatch.await(10, TimeUnit.SECONDS))
+        assertEquals(OperationErrorKind.LOCKED_DRAFT_ACTIVE, blockedErr.get())
+        assertEquals("Hidden locked draft session must remain untouched", lockedSessionId, vm.uiState.value.studioSession?.sessionId)
+        assertTrue("Hidden locked draft directory must remain intact", lockedDir.isDirectory)
+        assertTrue(vm.uiState.value.studioLockedHidden)
     }
 
     @Test
@@ -413,7 +583,7 @@ class StudioIntegrityAndFidelityAndroidTest {
         val jpg2 = createValidJpeg("rt_2.jpg", "Orig 2")
         val replacement = createValidJpeg("rt_new.jpg", "Retaken 1", Color.GREEN)
 
-        val vm = BestScanViewModel(app, SavedStateHandle())
+        val vm = newIsolatedViewModel()
         waitUntil { vm.uiState.value.libraryLoaded }
         vm.pendingScanMode = ScanModeRequest.DOCUMENT
         vm.handleScanResult(null, 2, listOf(Uri.fromFile(jpg1), Uri.fromFile(jpg2)), { _, _, _ -> }, {})

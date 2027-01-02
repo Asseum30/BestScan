@@ -120,7 +120,13 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
-    private var hostViewModel: BestScanViewModel? = null
+    internal var hostViewModel: BestScanViewModel? = null
+        private set
+
+    companion object {
+        @Volatile
+        internal var testViewModelFactoryOverride: androidx.lifecycle.ViewModelProvider.Factory? = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,7 +134,7 @@ class MainActivity : ComponentActivity() {
         PDFBoxResourceLoader.init(applicationContext)
 
         setContent {
-            val vm: BestScanViewModel = viewModel()
+            val vm: BestScanViewModel = viewModel(factory = testViewModelFactoryOverride)
             hostViewModel = vm
             val state by vm.uiState.collectAsState()
 
@@ -910,6 +916,11 @@ internal fun BestScanAppHost(
                     }
                 }
 
+                var showDiscardLockedDraftConfirm by remember { mutableStateOf(false) }
+                if (state.studioSession == null || !state.studioLockedHidden) {
+                    showDiscardLockedDraftConfirm = false
+                }
+
                 if (state.studioSession != null && state.studioLockedHidden) {
                     Card(
                         modifier = Modifier
@@ -936,7 +947,7 @@ internal fun BestScanAppHost(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End
                             ) {
-                                TextButton(onClick = vm::cancelStudioSession) {
+                                TextButton(onClick = { showDiscardLockedDraftConfirm = true }) {
                                     Text(s.studioDiscard, color = MaterialTheme.colorScheme.error)
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -946,6 +957,29 @@ internal fun BestScanAppHost(
                             }
                         }
                     }
+                }
+
+                if (showDiscardLockedDraftConfirm && state.studioSession != null && state.studioLockedHidden) {
+                    AlertDialog(
+                        onDismissRequest = { showDiscardLockedDraftConfirm = false },
+                        title = { Text(s.studioDiscardTitle) },
+                        text = { Text(s.studioDiscardEditBody) },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showDiscardLockedDraftConfirm = false
+                                    vm.cancelStudioSession()
+                                }
+                            ) {
+                                Text(s.studioDiscard, color = MaterialTheme.colorScheme.error)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showDiscardLockedDraftConfirm = false }) {
+                                Text(s.studioContinueEditing)
+                            }
+                        }
+                    )
                 }
 
                 Box(modifier = Modifier.weight(1f)) {

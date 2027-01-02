@@ -87,7 +87,7 @@ jobs:
           arch: ${{ matrix.arch }}
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: ./gradlew connectedDebugAndroidTest --no-daemon
+          script: ./gradlew connectedDebugAndroidTest --no-daemon && bash scripts/verify_process_death.sh
 
   # 3. Trusted Signed Release APK Build (ONLY on main push or explicit workflow_dispatch; NEVER on PRs)
   sign-release:
