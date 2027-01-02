@@ -212,17 +212,15 @@ fun PostScanEditorScreen(
         val rendered = withContext(Dispatchers.IO) {
             ImageEditorUtils.renderPageBitmap(page, maxDimension = 1280, includeAnnotations = true)
         }
-        val old = previewBitmap
+        // Never recycle the previous Compose-drawn bitmap synchronously; Android RenderThread
+        // may still hold a display-list reference for the outgoing frame. Dropping the reference
+        // allows ART GC to reclaim it safely once drawing finishes.
         previewBitmap = rendered
         isRenderingPreview = false
-        if (old != null && old !== rendered && !old.isRecycled) {
-            old.recycle()
-        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
             previewBitmap = null
         }
     }
