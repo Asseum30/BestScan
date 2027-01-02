@@ -355,8 +355,7 @@ class StudioIntegrityAndFidelityAndroidTest {
             )
         }
         vm1.selectStudioPage(1)
-        // Give background manifest writer time to flush & fsync
-        delay(300L)
+        vm1.flushPendingDraftPersistence()
         assertEquals("No library document should exist before explicit Save", 0, vm1.repository.loadDocuments().size)
 
         // 2. Simulate genuine cold relaunch (brand-new ViewModel + empty SavedStateHandle — zero in-memory state!)
@@ -400,7 +399,7 @@ class StudioIntegrityAndFidelityAndroidTest {
         vm3.handleScanResult(null, 1, listOf(Uri.fromFile(jpg1)), { _, _, _ -> }, {})
         waitUntil { vm3.uiState.value.studioSession != null }
         vm3.cancelStudioSession()
-        delay(300L)
+        vm3.flushPendingDraftPersistence()
 
         val vm4 = BestScanViewModel(app, SavedStateHandle())
         waitUntil { vm4.uiState.value.libraryLoaded }

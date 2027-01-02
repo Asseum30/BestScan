@@ -225,9 +225,13 @@ fun PostScanEditorScreen(
         }
     }
 
+    val latestSession by androidx.compose.runtime.rememberUpdatedState(session)
+    val latestIsSaving by androidx.compose.runtime.rememberUpdatedState(isSaving)
+    val latestOnConfirmDiscard by androidx.compose.runtime.rememberUpdatedState(onConfirmDiscard)
+
     // Unified exit handler for Close (X), system Back button, and Back gesture
     fun handleExitRequest() {
-        if (isSaving) return
+        if (latestIsSaving) return
         when {
             showDiscardConfirmDialog -> showDiscardConfirmDialog = false
             showRenameDialog -> showRenameDialog = false
@@ -237,12 +241,12 @@ fun PostScanEditorScreen(
             showPageTitleDialog -> showPageTitleDialog = false
             ocrResultText != null -> ocrResultText = null
             activeSubTool != ActiveSubTool.NONE -> activeSubTool = ActiveSubTool.NONE
-            session.needsDiscardConfirmation -> showDiscardConfirmDialog = true
-            else -> onConfirmDiscard()
+            latestSession.needsDiscardConfirmation -> showDiscardConfirmDialog = true
+            else -> latestOnConfirmDiscard()
         }
     }
 
-    BackHandler(onBack = ::handleExitRequest)
+    BackHandler { handleExitRequest() }
 
     Scaffold(
         topBar = {
@@ -250,7 +254,7 @@ fun PostScanEditorScreen(
                 navigationIcon = {
                     IconButton(
                         enabled = !isSaving,
-                        onClick = ::handleExitRequest
+                        onClick = { handleExitRequest() }
                     ) {
                         Icon(Icons.Default.Close, contentDescription = s.close)
                     }

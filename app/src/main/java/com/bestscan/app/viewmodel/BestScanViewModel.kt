@@ -172,6 +172,9 @@ class BestScanViewModel internal constructor(
     private val sessionAuth = SessionAuthorizationTracker(initiallyForeground = true)
     private val activeBusyCount = AtomicInteger(0)
     private val studioSaveInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val draftPersistMutex = kotlinx.coroutines.sync.Mutex()
+    private val latestDraftSnapshot = java.util.concurrent.atomic.AtomicReference<com.bestscan.app.data.PersistedStudioDraft?>(null)
+    @Volatile
     private var draftPersistJob: kotlinx.coroutines.Job? = null
 
     private val initialLanguagePair = prefs.resolveLanguage()
@@ -545,10 +548,32 @@ class BestScanViewModel internal constructor(
         )
 
     private fun persistStudioSessionAsync(session: StudioSession) {
-        draftPersistJob?.cancel()
-        val snapshot = session.toPersistedDraft()
+        latestDraftSnapshot.set(session.toPersistedDraft())
         draftPersistJob = viewModelScope.launch(Dispatchers.IO) {
-            studioDraftStore.saveManifest(snapshot)
+            draftPersistMutex.lock()
+            try {
+                while (true) {
+                    val snap = latestDraftSnapshot.getAndSet(null) ?: break
+                    studioDraftStore.saveManifest(snap)
+                }
+            } finally {
+                draftPersistMutex.unlock()
+            }
+        }
+    }
+
+    internal suspend fun flushPendingDraftPersistence() {
+        draftPersistJob?.join()
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            draftPersistMutex.lock()
+            try {
+                while (true) {
+                    val snap = latestDraftSnapshot.getAndSet(null) ?: break
+                    studioDraftStore.saveManifest(snap)
+                }
+            } finally {
+                draftPersistMutex.unlock()
+            }
         }
     }
 
@@ -580,11 +605,16 @@ class BestScanViewModel internal constructor(
             canRetake = canRetake,
             isLockedSource = isLockedSource
         )
-        draftPersistJob?.cancel()
+        latestDraftSnapshot.set(null)
         kotlinx.coroutines.withContext(Dispatchers.IO) {
-            studioDraftStore.saveManifest(newSession.toPersistedDraft())
-            if (previous != null && previous.sessionDir != sessionDir) {
-                runCatching { previous.sessionDir.deleteRecursively() }
+            draftPersistMutex.lock()
+            try {
+                studioDraftStore.saveManifest(newSession.toPersistedDraft())
+                if (previous != null && previous.sessionDir != sessionDir) {
+                    runCatching { previous.sessionDir.deleteRecursively() }
+                }
+            } finally {
+                draftPersistMutex.unlock()
             }
         }
         pendingRetakePageIndex = null
@@ -745,10 +775,16 @@ class BestScanViewModel internal constructor(
         if (_uiState.value.isStudioSaving) return
         val current = _uiState.value.studioSession ?: return
         pendingRetakePageIndex = null
-        draftPersistJob?.cancel()
+        latestDraftSnapshot.set(null)
         _uiState.update { it.copy(studioSession = null, studioLockedHidden = false) }
-        viewModelScope.launch(Dispatchers.IO) {
-            studioDraftStore.clearActiveDraft(current.sessionDir)
+        draftPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            draftPersistMutex.lock()
+            try {
+                latestDraftSnapshot.set(null)
+                studioDraftStore.clearActiveDraft(current.sessionDir)
+            } finally {
+                draftPersistMutex.unlock()
+            }
         }
     }
 
