@@ -7,9 +7,12 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.googlecode.tesseract.android.TessBaseAPI
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -26,12 +29,15 @@ enum class OcrScript {
 }
 
 /**
- * Dual-engine offline OCR:
- * - Arabic script: Tesseract4Android with bundled `tessdata_fast/ara.traineddata` (100% offline).
- * - Latin script (EN/FR/DE/ES/TR): Google ML Kit Text Recognition (on-device).
- * - AUTO: prioritizes Arabic when preferred (or when app UI is Arabic) and falls back across engines
- *   so bilingual documents (e.g. Arabic + French/English) extract cleanly.
- * Streams and recycles ONE memory-bounded page bitmap at a time and honors coroutine cancellation.
+ * Dual-engine offline OCR with spatial layout preservation:
+ * - Embedded digital PDF text is extracted directly via PdfBox when present.
+ * - Scanned/image PDFs run BOTH:
+ *   1. Google ML Kit Text Recognition (on-device Latin/French/English/German/Spanish/Turkish)
+ *      with bounding-box row grouping via [OcrLayoutFormatter.formatLinesByRow].
+ *   2. Tesseract4Android with bundled `tessdata_fast/ara.traineddata` (100% offline Arabic).
+ * - In [OcrScript.AUTO], bilingual documents (e.g. Arabic + French bills) always preserve BOTH
+ *   scripts regardless of the current app UI language.
+ * - Streams and recycles ONE memory-bounded page bitmap at a time and honors coroutine cancellation.
  */
 object OcrHelper {
 
@@ -57,6 +63,91 @@ object OcrHelper {
         }
     }
 
+    private fun initArabicTesseract(context: Context): TessBaseAPI? {
+        val dataRoot = ensureArabicTessdata(context) ?: return null
+        val api = TessBaseAPI()
+        return if (api.init(dataRoot.absolutePath, "ara")) {
+            api
+        } else {
+            api.recycle()
+            null
+        }
+    }
+
+    private fun extractEmbeddedPdfText(readablePdf: File): String? {
+        return try {
+            PDDocument.load(readablePdf).use { doc ->
+                if (doc.numberOfPages <= 0) return null
+                val stripper = PDFTextStripper().apply {
+                    sortByPosition = true
+                }
+                val raw = stripper.getText(doc).orEmpty()
+                val cleaned = OcrLayoutFormatter.cleanOcrNoise(raw)
+                val nonWs = cleaned.count { !it.isWhitespace() }
+                if (nonWs >= 20) cleaned else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatMlKitTextSpatially(visionText: Text): String {
+        val positioned = mutableListOf<PositionedLine>()
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
+                val txt = line.text.trim()
+                if (txt.isNotEmpty()) {
+                    positioned.add(
+                        PositionedLine(
+                            text = txt,
+                            left = box.left,
+                            top = box.top,
+                            right = box.right,
+                            bottom = box.bottom
+                        )
+                    )
+                }
+            }
+        }
+        return if (positioned.isNotEmpty()) {
+            OcrLayoutFormatter.formatLinesByRow(positioned)
+        } else {
+            OcrLayoutFormatter.cleanOcrNoise(visionText.text)
+        }
+    }
+
+    suspend fun extractTextFromBitmap(
+        context: Context,
+        bitmap: Bitmap,
+        script: OcrScript = OcrScript.AUTO,
+        preferArabic: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        val mlKitRecognizer = if (script != OcrScript.ARABIC) {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        } else {
+            null
+        }
+        val tess = if (script == OcrScript.ARABIC || script == OcrScript.AUTO) {
+            initArabicTesseract(context)
+        } else {
+            null
+        }
+        try {
+            recognizePage(
+                bitmap = bitmap,
+                script = script,
+                preferArabicOrder = preferArabic,
+                tess = tess,
+                mlKitRecognizer = mlKitRecognizer
+            )
+        } finally {
+            mlKitRecognizer?.close()
+            tess?.recycle()
+        }
+    }
+
     suspend fun extractTextFromPdf(
         context: Context,
         pdfFile: File,
@@ -66,32 +157,31 @@ object OcrHelper {
         if (!pdfFile.exists()) return@withContext ""
         coroutineContext.ensureActive()
 
-        val useArabicPrimary = script == OcrScript.ARABIC || (script == OcrScript.AUTO && preferArabic)
-        val mlKitRecognizer = if (script != OcrScript.ARABIC) {
-            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-        } else {
-            null
-        }
-
+        val (readablePdf, isTempPdf) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
+        var mlKitRecognizer: com.google.mlkit.vision.text.TextRecognizer? = null
         var tess: TessBaseAPI? = null
-        if (script == OcrScript.ARABIC || script == OcrScript.AUTO) {
-            val dataRoot = ensureArabicTessdata(context)
-            if (dataRoot != null) {
-                val api = TessBaseAPI()
-                if (api.init(dataRoot.absolutePath, "ara")) {
-                    tess = api
-                } else {
-                    api.recycle()
+
+        try {
+            // Fast path: if the PDF already contains a real embedded text layer, use it directly.
+            if (script == OcrScript.AUTO) {
+                val embedded = extractEmbeddedPdfText(readablePdf)
+                if (!embedded.isNullOrBlank()) {
+                    return@withContext embedded
                 }
             }
-        }
 
-        val (readablePdf, isTempPdf) = DocumentCrypto.prepareReadableFile(context, pdfFile, "pdf")
-        val resultBuilder = StringBuilder()
-        val maxPixels = BitmapBudget.safeSingleBitmapMaxPixels(
-            hardCapPixels = BitmapBudget.DEFAULT_OCR_MAX_PIXELS
-        )
-        try {
+            if (script != OcrScript.ARABIC) {
+                mlKitRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            }
+            if (script == OcrScript.ARABIC || script == OcrScript.AUTO) {
+                tess = initArabicTesseract(context)
+            }
+
+            val resultBuilder = StringBuilder()
+            val maxPixels = BitmapBudget.safeSingleBitmapMaxPixels(
+                hardCapPixels = BitmapBudget.DEFAULT_OCR_MAX_PIXELS
+            )
+
             ParcelFileDescriptor.open(readablePdf, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
                 PdfRenderer(fd).use { renderer ->
                     val totalPages = renderer.pageCount
@@ -103,7 +193,7 @@ object OcrHelper {
                                 val (width, height) = BitmapBudget.computeRenderDimensions(
                                     pageWidthPt = page.width,
                                     pageHeightPt = page.height,
-                                    targetWidth = 1500,
+                                    targetWidth = 1800,
                                     maxTotalPixels = maxPixels
                                 )
                                 Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
@@ -115,7 +205,7 @@ object OcrHelper {
                             val pageText = recognizePage(
                                 bitmap = bitmap,
                                 script = script,
-                                useArabicPrimary = useArabicPrimary,
+                                preferArabicOrder = preferArabic,
                                 tess = tess,
                                 mlKitRecognizer = mlKitRecognizer
                             )
@@ -133,26 +223,26 @@ object OcrHelper {
                     }
                 }
             }
+            resultBuilder.toString().trim()
         } finally {
             mlKitRecognizer?.close()
             tess?.recycle()
             if (isTempPdf) runCatching { readablePdf.delete() }
         }
-
-        resultBuilder.toString().trim()
     }
 
     private suspend fun recognizePage(
         bitmap: Bitmap,
         script: OcrScript,
-        useArabicPrimary: Boolean,
+        preferArabicOrder: Boolean,
         tess: TessBaseAPI?,
         mlKitRecognizer: com.google.mlkit.vision.text.TextRecognizer?
     ): String {
         suspend fun runLatin(): String {
             val recognizer = mlKitRecognizer ?: return ""
             return try {
-                recognizer.process(InputImage.fromBitmap(bitmap, 0)).await().text.trim()
+                val visionText = recognizer.process(InputImage.fromBitmap(bitmap, 0)).await()
+                formatMlKitTextSpatially(visionText)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
@@ -164,7 +254,7 @@ object OcrHelper {
             val api = tess ?: return ""
             return try {
                 api.setImage(bitmap)
-                (api.utF8Text ?: "").trim()
+                OcrLayoutFormatter.cleanOcrNoise(api.utF8Text ?: "")
             } catch (_: Exception) {
                 ""
             }
@@ -174,19 +264,15 @@ object OcrHelper {
             OcrScript.ARABIC -> runArabic()
             OcrScript.LATIN -> runLatin()
             OcrScript.AUTO -> {
-                if (useArabicPrimary) {
-                    val ar = runArabic()
-                    val latin = runLatin()
-                    when {
-                        ar.length >= 12 && latin.length >= 12 && !WordDocxBuilder.containsRtlChars(latin) ->
-                            "$ar\n\n$latin"
-                        ar.length >= latin.length -> ar
-                        else -> latin
-                    }
-                } else {
-                    val latin = runLatin()
-                    if (latin.length >= 12) latin else runArabic().ifBlank { latin }
-                }
+                // Always evaluate both engines on scanned pages so bilingual Arabic+French/English
+                // documents never drop Arabic when the UI is in English/French, or drop Latin when in Arabic.
+                val latin = runLatin()
+                val arabic = runArabic()
+                OcrLayoutFormatter.mergeBilingualOcr(
+                    arabicRaw = arabic,
+                    latinRaw = latin,
+                    preferArabicOrder = preferArabicOrder
+                )
             }
         }
     }

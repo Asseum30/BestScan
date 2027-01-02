@@ -141,15 +141,24 @@ class DocumentUseCases(
     suspend fun exportWordFile(
         doc: ScannedDocument,
         language: AppLanguage,
-        emptyFallback: String
+        emptyFallback: String,
+        mode: com.bestscan.app.util.WordExportMode = com.bestscan.app.util.WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE
     ): OperationResult<File> = runSafely {
+        val pdfFile = File(doc.pdfPath)
         val text = OcrHelper.extractTextFromPdf(
             context = context,
-            pdfFile = File(doc.pdfPath),
+            pdfFile = pdfFile,
             preferArabic = language == AppLanguage.AR
         )
         withContext(Dispatchers.IO) {
-            PdfTools.createWordDocx(context, doc.name, text, emptyFallback = emptyFallback)
+            PdfTools.createWordDocx(
+                context = context,
+                docName = doc.name,
+                extractedText = text,
+                emptyFallback = emptyFallback,
+                mode = mode,
+                pdfFile = pdfFile
+            )
         }
     }
 
@@ -201,6 +210,84 @@ class DocumentUseCases(
         }
         if (!ok) throw IOException("Downloads export failed")
         true
+    }
+
+    suspend fun stageUrisForStudio(uris: List<Uri>, sessionDir: File): OperationResult<List<File>> = runSafely {
+        withContext(Dispatchers.IO) {
+            if (!sessionDir.exists()) sessionDir.mkdirs()
+            val staged = mutableListOf<File>()
+            uris.forEachIndexed { idx, uri ->
+                val out = File(sessionDir, "src_${idx + 1}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
+                val copied = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        java.io.FileOutputStream(out).use { output -> input.copyTo(output) }
+                        true
+                    } ?: false
+                }.getOrDefault(false)
+                if (copied && out.exists() && out.length() > 0L) {
+                    staged.add(out)
+                } else {
+                    runCatching { out.delete() }
+                }
+            }
+            if (staged.isEmpty()) throw IOException("No valid images staged for studio")
+            staged
+        }
+    }
+
+    suspend fun stagePdfForStudio(doc: ScannedDocument, sessionDir: File): OperationResult<List<File>> = runSafely {
+        withContext(Dispatchers.IO) {
+            val images = PdfTools.renderPdfPagesToTempImages(
+                context = context,
+                pdfFile = File(doc.pdfPath),
+                targetDir = sessionDir,
+                maxWidth = 1800,
+                jpegQuality = 90
+            )
+            if (images.isEmpty()) throw IOException("Failed to render pages for studio")
+            images.map { it.file }
+        }
+    }
+
+    suspend fun saveStudioNewDocument(
+        pages: List<com.bestscan.app.util.StudioPageState>,
+        title: String,
+        scanMode: String,
+        applyTimestamp: Boolean
+    ): OperationResult<ScannedDocument> = runSafely {
+        withContext(Dispatchers.IO) {
+            val outDir = File(
+                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(context),
+                "render_${java.util.UUID.randomUUID().toString().take(8)}"
+            )
+            try {
+                val jpegs = com.bestscan.app.util.ImageEditorUtils.renderPagesToJpegs(pages, outDir)
+                repository.saveDocumentFromImageFiles(title, jpegs, scanMode, applyTimestamp)
+                    ?: throw IOException("Failed to save studio document")
+            } finally {
+                runCatching { outDir.deleteRecursively() }
+            }
+        }
+    }
+
+    suspend fun saveStudioEditedDocument(
+        sourceDoc: ScannedDocument,
+        pages: List<com.bestscan.app.util.StudioPageState>,
+        newName: String
+    ): OperationResult<ScannedDocument> = runSafely {
+        withContext(Dispatchers.IO) {
+            val outDir = File(
+                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(context),
+                "render_${java.util.UUID.randomUUID().toString().take(8)}"
+            )
+            try {
+                val jpegs = com.bestscan.app.util.ImageEditorUtils.renderPagesToJpegs(pages, outDir)
+                repository.replaceDocumentFromImageFiles(sourceDoc, jpegs, newName)
+                    ?: throw IOException("Failed to save edited studio document")
+            } finally {
+                runCatching { outDir.deleteRecursively() }
+            }
+        }
     }
 
     private inline fun <T> runSafely(block: () -> T): OperationResult<T> {

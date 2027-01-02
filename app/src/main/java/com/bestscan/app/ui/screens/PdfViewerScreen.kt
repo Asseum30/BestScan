@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -114,7 +115,8 @@ fun PdfViewerScreen(
     onSaveLongImageToGallery: (ScannedDocument) -> Unit,
     onShareLongImage: (ScannedDocument) -> Unit,
     onSaveToDownloads: (ScannedDocument) -> Unit,
-    onDeleteDocument: (ScannedDocument) -> Unit
+    onDeleteDocument: (ScannedDocument) -> Unit,
+    onOpenStudioEditor: (ScannedDocument) -> Unit = {}
 ) {
     val s = LocalAppStrings.current
     val currentAppLanguage = LocalAppLanguage.current
@@ -137,6 +139,7 @@ fun PdfViewerScreen(
     var showSignatureDialog by remember { mutableStateOf(false) }
     var showWatermarkDialog by remember { mutableStateOf(false) }
     var showPageEditorDialog by remember { mutableStateOf(false) }
+    var showEditChoiceDialog by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
     var showTagsDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -150,6 +153,8 @@ fun PdfViewerScreen(
             pageLoader.close()
         }
     }
+
+    BackHandler(onBack = onBack)
 
     Scaffold(
         topBar = {
@@ -207,7 +212,7 @@ fun PdfViewerScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     ViewerBottomAction(Icons.Default.AddAPhoto, s.add) { onAddPagesFromCamera(document) }
-                    ViewerBottomAction(Icons.Default.Edit, s.edit) { showPageEditorDialog = true }
+                    ViewerBottomAction(Icons.Default.Edit, s.edit) { showEditChoiceDialog = true }
                     ViewerBottomAction(Icons.Default.Share, s.share, tint = MaterialTheme.colorScheme.primary) { onOpenShareSheet(document) }
                     ViewerBottomAction(Icons.Default.Description, s.toWord) { onExportWord(document) }
                     ViewerBottomAction(Icons.Default.Draw, s.sign) { showSignatureDialog = true }
@@ -430,6 +435,30 @@ fun PdfViewerScreen(
             onApply = { wm ->
                 showWatermarkDialog = false
                 onApplyWatermark(document, wm)
+            }
+        )
+    }
+
+    if (showEditChoiceDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditChoiceDialog = false },
+            title = { Text(s.studioEditChoiceTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetListRow(Icons.Default.Edit, s.studioEditChoiceStudio) {
+                        showEditChoiceDialog = false
+                        onOpenStudioEditor(document)
+                    }
+                    HorizontalDivider()
+                    SheetListRow(Icons.Default.PictureAsPdf, s.studioEditChoicePages) {
+                        showEditChoiceDialog = false
+                        showPageEditorDialog = true
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showEditChoiceDialog = false }) { Text(s.cancel) }
             }
         )
     }

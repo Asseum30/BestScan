@@ -52,6 +52,17 @@ enum class PendingStorageAction {
     DOWNLOADS_PDF
 }
 
+data class StudioSession(
+    val sessionId: String,
+    val sessionDir: File,
+    val pageFiles: List<File>,
+    val initialTitle: String,
+    val scanMode: String,
+    val applyTimestamp: Boolean,
+    val editingExistingDocId: String? = null,
+    val canRetake: Boolean = false
+)
+
 data class BestScanUiState(
     val documents: List<ScannedDocument> = emptyList(),
     val folders: List<DocumentFolder> = emptyList(),
@@ -73,7 +84,9 @@ data class BestScanUiState(
     val inconsistentProtectionDocIds: Set<String> = emptySet(),
     // Strictly in-memory OCR display state (never persisted to SavedStateHandle or rememberSaveable)
     val quickOcrResult: String? = null,
-    val quickOcrSourceDocId: String? = null
+    val quickOcrSourceDocId: String? = null,
+    // Strictly in-memory active Studio Editor session (temp files live in cacheDir/studio_tmp)
+    val studioSession: StudioSession? = null
 ) {
     val activeDocument: ScannedDocument?
         get() = activeDocumentId?.let { id -> documents.find { it.id == id } }
@@ -178,6 +191,7 @@ class BestScanViewModel internal constructor(
         viewModelScope.launch(Dispatchers.IO) {
             DocumentCrypto.wipeDecryptedCache(getApplication(), maxAgeMillis = 0L)
             PdfTools.cleanupShareCache(getApplication())
+            com.bestscan.app.util.ImageEditorUtils.cleanupStudioCache(getApplication(), maxAgeMillis = 0L)
         }
         viewModelScope.launch {
             val docs = repository.loadDocuments()
@@ -195,12 +209,18 @@ class BestScanViewModel internal constructor(
         if (inconsistentIds.isNotEmpty()) {
             sessionAuth.revokeAll(inconsistentIds)
         }
+        var orphanStudioDir: File? = null
         _uiState.update { state ->
             val clearActive = state.activeDocumentId != null && inconsistentIds.contains(state.activeDocumentId)
             if (clearActive) {
                 savedStateHandle[KEY_ACTIVE_DOC_ID] = null
             }
             val clearOcr = state.quickOcrSourceDocId != null && inconsistentIds.contains(state.quickOcrSourceDocId)
+            val clearStudio = state.studioSession?.editingExistingDocId != null &&
+                inconsistentIds.contains(state.studioSession.editingExistingDocId)
+            if (clearStudio) {
+                orphanStudioDir = state.studioSession?.sessionDir
+            }
             state.copy(
                 documents = docs ?: state.documents,
                 folders = folders ?: state.folders,
@@ -219,8 +239,12 @@ class BestScanViewModel internal constructor(
                 pendingPinRecoveryCount = repository.pendingPinRecoveryCount,
                 inconsistentProtectionDocIds = inconsistentIds,
                 quickOcrResult = if (clearOcr) null else state.quickOcrResult,
-                quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId
+                quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId,
+                studioSession = if (clearStudio) null else state.studioSession
             )
+        }
+        orphanStudioDir?.let { dir ->
+            viewModelScope.launch(Dispatchers.IO) { runCatching { dir.deleteRecursively() } }
         }
     }
 
@@ -417,6 +441,135 @@ class BestScanViewModel internal constructor(
         return true
     }
 
+    private fun newStudioTitle(prefix: String): String {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        return "$prefix $stamp"
+    }
+
+    private fun startStudioSession(
+        sessionDir: File,
+        pageFiles: List<File>,
+        initialTitle: String,
+        scanMode: String,
+        applyTimestamp: Boolean,
+        editingExistingDocId: String? = null,
+        canRetake: Boolean = false
+    ) {
+        val previous = _uiState.value.studioSession
+        if (previous != null && previous.sessionDir != sessionDir) {
+            viewModelScope.launch(Dispatchers.IO) { runCatching { previous.sessionDir.deleteRecursively() } }
+        }
+        _uiState.update {
+            it.copy(
+                studioSession = StudioSession(
+                    sessionId = java.util.UUID.randomUUID().toString(),
+                    sessionDir = sessionDir,
+                    pageFiles = pageFiles,
+                    initialTitle = initialTitle,
+                    scanMode = scanMode,
+                    applyTimestamp = applyTimestamp,
+                    editingExistingDocId = editingExistingDocId,
+                    canRetake = canRetake
+                )
+            )
+        }
+    }
+
+    fun cancelStudioSession() {
+        val current = _uiState.value.studioSession ?: return
+        _uiState.update { it.copy(studioSession = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { current.sessionDir.deleteRecursively() }
+        }
+    }
+
+    fun openDocumentInStudio(
+        doc: ScannedDocument,
+        onError: (OperationErrorKind) -> Unit
+    ) {
+        if (rejectIfUnavailable(listOf(doc.id), onError)) return
+        val capturedEpoch = sessionAuth.captureForegroundEpoch()
+        runBusy {
+            val sessionDir = File(
+                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(getApplication()),
+                "doc_${java.util.UUID.randomUUID().toString().take(8)}"
+            )
+            when (val res = useCases.stagePdfForStudio(doc, sessionDir)) {
+                is OperationResult.Success -> {
+                    if (doc.isLocked && !sessionAuth.isEpochActive(capturedEpoch)) {
+                        runCatching { sessionDir.deleteRecursively() }
+                        return@runBusy
+                    }
+                    startStudioSession(
+                        sessionDir = sessionDir,
+                        pageFiles = res.value,
+                        initialTitle = doc.name,
+                        scanMode = doc.scanMode,
+                        applyTimestamp = false,
+                        editingExistingDocId = doc.id,
+                        canRetake = false
+                    )
+                }
+                is OperationResult.Failure -> {
+                    runCatching { sessionDir.deleteRecursively() }
+                    onError(res.kind)
+                }
+            }
+        }
+    }
+
+    fun completeStudioSession(
+        pages: List<com.bestscan.app.util.StudioPageState>,
+        title: String,
+        shareAfterSave: Boolean,
+        onSaved: (ScannedDocument, Boolean) -> Unit,
+        onError: (OperationErrorKind) -> Unit
+    ) {
+        val session = _uiState.value.studioSession ?: return
+        val editingDocId = session.editingExistingDocId
+        if (editingDocId != null && rejectIfUnavailable(listOf(editingDocId), onError)) {
+            cancelStudioSession()
+            return
+        }
+        val capturedEpoch = sessionAuth.captureForegroundEpoch()
+        runBusy {
+            val result: OperationResult<ScannedDocument> = if (editingDocId != null) {
+                val target = findDocumentById(editingDocId)
+                    ?: repository.loadDocuments().find { it.id == editingDocId }
+                if (target == null) {
+                    OperationResult.Failure(OperationErrorKind.GENERIC)
+                } else {
+                    useCases.saveStudioEditedDocument(target, pages, title)
+                }
+            } else {
+                useCases.saveStudioNewDocument(
+                    pages = pages,
+                    title = title,
+                    scanMode = session.scanMode,
+                    applyTimestamp = session.applyTimestamp
+                )
+            }
+
+            val docs = repository.loadDocuments()
+            syncRepositorySecurityState(docs = docs)
+
+            when (result) {
+                is OperationResult.Success -> {
+                    _uiState.update { it.copy(studioSession = null) }
+                    runCatching { session.sessionDir.deleteRecursively() }
+                    val grantUnlock = editingDocId != null && sessionAuth.isEpochActive(capturedEpoch)
+                    openActiveDocument(
+                        result.value,
+                        markSessionUnlocked = grantUnlock,
+                        capturedEpoch = capturedEpoch
+                    )
+                    onSaved(result.value, shareAfterSave)
+                }
+                is OperationResult.Failure -> onError(result.kind)
+            }
+        }
+    }
+
     fun handleScanResult(
         pdfUri: Uri?,
         pdfPageCount: Int,
@@ -424,6 +577,37 @@ class BestScanViewModel internal constructor(
         onSuccess: (ScannedDocument, Int, Int) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) = runBusy {
+        if ((pendingScanMode == ScanModeRequest.DOCUMENT || pendingScanMode == ScanModeRequest.TIMESTAMP) &&
+            pageImageUris.isNotEmpty()
+        ) {
+            val sessionDir = File(
+                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(getApplication()),
+                "scan_${java.util.UUID.randomUUID().toString().take(8)}"
+            )
+            when (val staged = useCases.stageUrisForStudio(pageImageUris, sessionDir)) {
+                is OperationResult.Success -> {
+                    val isTs = pendingScanMode == ScanModeRequest.TIMESTAMP
+                    startStudioSession(
+                        sessionDir = sessionDir,
+                        pageFiles = staged.value,
+                        initialTitle = newStudioTitle("BestScan"),
+                        scanMode = if (isTs) "Timestamp" else "PDF",
+                        applyTimestamp = isTs,
+                        editingExistingDocId = null,
+                        canRetake = true
+                    )
+                    return@runBusy
+                }
+                is OperationResult.Failure -> {
+                    runCatching { sessionDir.deleteRecursively() }
+                    if (pdfUri == null) {
+                        onError(staged.kind)
+                        return@runBusy
+                    }
+                }
+            }
+        }
+
         var succeededPages = pdfPageCount
         var failedPages = 0
         val result: OperationResult<ScannedDocument> = when (pendingScanMode) {
@@ -473,6 +657,32 @@ class BestScanViewModel internal constructor(
         onSuccess: (ScannedDocument, Int, Int) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) = runBusy {
+        if (pendingImageImportMode == ImageImportMode.NEW_PDF && uris.isNotEmpty()) {
+            val sessionDir = File(
+                com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(getApplication()),
+                "img_${java.util.UUID.randomUUID().toString().take(8)}"
+            )
+            when (val staged = useCases.stageUrisForStudio(uris, sessionDir)) {
+                is OperationResult.Success -> {
+                    startStudioSession(
+                        sessionDir = sessionDir,
+                        pageFiles = staged.value,
+                        initialTitle = newStudioTitle("Images"),
+                        scanMode = "IMG→PDF",
+                        applyTimestamp = false,
+                        editingExistingDocId = null,
+                        canRetake = false
+                    )
+                    return@runBusy
+                }
+                is OperationResult.Failure -> {
+                    runCatching { sessionDir.deleteRecursively() }
+                    onError(staged.kind)
+                    return@runBusy
+                }
+            }
+        }
+
         var succeededPages = uris.size
         var failedPages = 0
         val result: OperationResult<ScannedDocument> = when (pendingImageImportMode) {
@@ -767,12 +977,13 @@ class BestScanViewModel internal constructor(
     fun exportWord(
         doc: ScannedDocument,
         emptyFallback: String,
+        mode: com.bestscan.app.util.WordExportMode = com.bestscan.app.util.WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE,
         onReady: (File) -> Unit,
         onError: (OperationErrorKind) -> Unit
     ) {
         if (rejectIfUnavailable(listOf(doc.id), onError)) return
         runBusy {
-            when (val res = useCases.exportWordFile(doc, _uiState.value.language, emptyFallback)) {
+            when (val res = useCases.exportWordFile(doc, _uiState.value.language, emptyFallback, mode)) {
                 is OperationResult.Success -> onReady(res.value)
                 is OperationResult.Failure -> onError(res.kind)
             }

@@ -1,5 +1,6 @@
 package com.bestscan.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -99,6 +100,11 @@ fun FilesTab(
 
     var isMultiSelect by remember { mutableStateOf(false) }
     val selectedIds = remember { mutableStateListOf<String>() }
+
+    BackHandler(enabled = isMultiSelect) {
+        selectedIds.clear()
+        isMultiSelect = false
+    }
 
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var folderNameInput by remember { mutableStateOf("") }

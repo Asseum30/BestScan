@@ -270,6 +270,94 @@ object PdfTools {
         }
     }
 
+    private fun decodeScaledBitmapFromFile(file: File, maxDim: Int = 2200): Bitmap? {
+        if (!file.exists() || file.length() <= 0L) return null
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+            var sampleSize = 1
+            while (boundsOpts.outWidth / sampleSize > maxDim || boundsOpts.outHeight / sampleSize > maxDim) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun createPdfFromImageFiles(
+        imageFiles: List<File>,
+        outputPdf: File,
+        addTimestamp: Boolean = false
+    ): PageBatchOutcome {
+        if (imageFiles.isEmpty()) return PageBatchOutcome(0, 0, 0)
+        var pageCount = 0
+        var failedCount = 0
+        val tsBitmap = if (addTimestamp) createTimestampBitmap(formatDate(System.currentTimeMillis())) else null
+        val pdDoc = PDDocument()
+        try {
+            imageFiles.forEach { file ->
+                val bmp = decodeScaledBitmapFromFile(file, maxDim = 2200)
+                if (bmp == null) {
+                    failedCount++
+                    return@forEach
+                }
+                try {
+                    addImagePageToPdDocument(pdDoc, bmp, tsBitmap)
+                    pageCount++
+                } catch (_: Exception) {
+                    failedCount++
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            if (pageCount > 0) {
+                pdDoc.save(outputPdf)
+            } else {
+                runCatching { outputPdf.delete() }
+            }
+            return PageBatchOutcome(
+                totalPages = pageCount,
+                succeededCount = pageCount,
+                failedCount = failedCount
+            )
+        } finally {
+            pdDoc.close()
+            tsBitmap?.recycle()
+        }
+    }
+
+    fun renderPdfPagesToTempImages(
+        context: Context,
+        pdfFile: File,
+        targetDir: File,
+        maxWidth: Int = 1400,
+        jpegQuality: Int = 88
+    ): List<EmbeddedPageImage> {
+        if (!pdfFile.exists()) return emptyList()
+        if (!targetDir.exists()) targetDir.mkdirs()
+        val images = mutableListOf<EmbeddedPageImage>()
+        try {
+            withReadablePdf(context, pdfFile) { readable ->
+                forEachRenderedPage(readable, maxWidth = maxWidth) { idx, _, bmp ->
+                    val imgFile = File(targetDir, "page_${idx + 1}_${java.util.UUID.randomUUID().toString().take(6)}.jpg")
+                    FileOutputStream(imgFile).use { out ->
+                        if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
+                            throw IllegalStateException("Failed to compress rendered PDF page")
+                        }
+                    }
+                    images.add(EmbeddedPageImage(imgFile, bmp.width, bmp.height))
+                }
+            }
+            return images
+        } catch (e: Exception) {
+            images.forEach { runCatching { it.file.delete() } }
+            throw e
+        }
+    }
+
     fun createIdCardPdf(
         context: Context,
         imageUris: List<Uri>,
@@ -926,19 +1014,53 @@ object PdfTools {
     }
 
     /**
-     * Creates a valid Microsoft Word (.docx) OpenXML file offline from extracted OCR text
-     * with RTL Arabic paragraph formatting and XML 1.0 control-character sanitization.
+     * Creates a valid Microsoft Word (.docx) OpenXML file offline:
+     * - [WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE]: embeds each A4-fitted page image plus
+     *   bilingual extracted editable text below, streaming and deleting temp JPEGs safely.
+     * - [WordExportMode.TEXT_ONLY]: formatted A4 editable text only with RTL Arabic support.
      */
     fun createWordDocx(
         context: Context,
         docName: String,
         extractedText: String,
-        emptyFallback: String = ""
+        emptyFallback: String = "",
+        mode: WordExportMode = WordExportMode.TEXT_ONLY,
+        pdfFile: File? = null
     ): File {
+        cleanupShareCache(context)
         val cleanName = sanitizeFileName(docName, 36)
         val outFile = File(shareTempDir(context), "${cleanName}_${java.util.UUID.randomUUID().toString().take(6)}.docx")
+        var renderedImages: List<EmbeddedPageImage> = emptyList()
         return try {
-            WordDocxBuilder.writeDocx(outFile, docName, extractedText, emptyFallback)
+            if (mode == WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE && pdfFile != null && pdfFile.exists()) {
+                val tmpImgDir = File(shareTempDir(context), "docx_img_${java.util.UUID.randomUUID().toString().take(6)}")
+                try {
+                    renderedImages = renderPdfPagesToTempImages(
+                        context = context,
+                        pdfFile = pdfFile,
+                        targetDir = tmpImgDir,
+                        maxWidth = 1400,
+                        jpegQuality = 86
+                    )
+                    WordDocxBuilder.writeDocxWithPageImages(
+                        outFile = outFile,
+                        pageImages = renderedImages,
+                        extractedText = extractedText,
+                        emptyFallback = emptyFallback
+                    )
+                } finally {
+                    renderedImages.forEach { runCatching { it.file.delete() } }
+                    runCatching { tmpImgDir.deleteRecursively() }
+                }
+            } else {
+                WordDocxBuilder.writeDocx(
+                    outFile = outFile,
+                    docName = docName,
+                    extractedText = extractedText,
+                    emptyFallback = emptyFallback,
+                    includeTitle = false
+                )
+            }
         } catch (e: Exception) {
             runCatching { outFile.delete() }
             throw e

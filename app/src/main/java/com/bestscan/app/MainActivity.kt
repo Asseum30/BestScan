@@ -12,6 +12,7 @@ import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -84,18 +85,21 @@ import com.bestscan.app.ui.screens.MeTab
 import com.bestscan.app.ui.screens.PageEditorDialog
 import com.bestscan.app.ui.screens.PdfViewerScreen
 import com.bestscan.app.ui.screens.PinDialog
+import com.bestscan.app.ui.screens.PostScanEditorScreen
 import com.bestscan.app.ui.screens.QrResultDialog
 import com.bestscan.app.ui.screens.SignatureDialog
 import com.bestscan.app.ui.screens.SmartShareBottomSheet
 import com.bestscan.app.ui.screens.ToolAction
 import com.bestscan.app.ui.screens.ToolsTab
 import com.bestscan.app.ui.screens.WatermarkDialog
+import com.bestscan.app.ui.screens.WordExportModeDialog
 import com.bestscan.app.ui.theme.BestScanTheme
 import com.bestscan.app.util.ClipboardHelper
 import com.bestscan.app.util.DocumentActionDecision
 import com.bestscan.app.util.LockPolicy
 import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.PendingLockChallenge
+import com.bestscan.app.util.WordExportMode
 import com.bestscan.app.viewmodel.BestScanViewModel
 import com.bestscan.app.viewmodel.ImageImportMode
 import com.bestscan.app.viewmodel.PendingStorageAction
@@ -157,6 +161,7 @@ internal fun BestScanAppHost(
     var docForWatermarkId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForSignatureId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForPageEditorId by rememberSaveable { mutableStateOf<String?>(null) }
+    var docForWordExportId by rememberSaveable { mutableStateOf<String?>(null) }
     var docForPinSetupId by rememberSaveable { mutableStateOf<String?>(null) }
     var qrResultValue by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingLockChallenge by remember { mutableStateOf<PendingLockChallenge?>(null) }
@@ -447,10 +452,11 @@ internal fun BestScanAppHost(
             .addOnFailureListener { showError(OperationErrorKind.GENERIC) }
     }
 
-    fun exportWordAndShare(doc: ScannedDocument) {
+    fun performWordExportAndShare(doc: ScannedDocument, mode: WordExportMode) {
         vm.exportWord(
             doc = doc,
             emptyFallback = s.ocrEmpty,
+            mode = mode,
             onReady = { docx ->
                 if (!PdfTools.shareFile(
                         activity,
@@ -465,6 +471,10 @@ internal fun BestScanAppHost(
             },
             onError = ::showError
         )
+    }
+
+    fun exportWordAndShare(doc: ScannedDocument) {
+        docForWordExportId = doc.id
     }
 
     fun exportExcelAndShare(doc: ScannedDocument) {
@@ -551,7 +561,10 @@ internal fun BestScanAppHost(
     val watermarkDoc = vm.findDocumentById(docForWatermarkId)
     val signatureDoc = vm.findDocumentById(docForSignatureId)
     val pageEditorDoc = vm.findDocumentById(docForPageEditorId)
+    val wordExportDoc = vm.findDocumentById(docForWordExportId)
     val ocrSourceDoc = vm.findDocumentById(state.quickOcrSourceDocId)
+    val studioSession = state.studioSession
+    val studioEditingDoc = vm.findDocumentById(studioSession?.editingExistingDocId)
 
     // Immediately close any open/restored dialog or viewer whose target has an inconsistent lock state
     LaunchedEffect(
@@ -561,8 +574,10 @@ internal fun BestScanAppHost(
         docForWatermarkId,
         docForSignatureId,
         docForPageEditorId,
+        docForWordExportId,
         docForPinSetupId,
-        state.quickOcrSourceDocId
+        state.quickOcrSourceDocId,
+        studioSession?.editingExistingDocId
     ) {
         val unavailable = state.inconsistentProtectionDocIds
         if (unavailable.isNotEmpty()) {
@@ -571,8 +586,10 @@ internal fun BestScanAppHost(
             if (docForWatermarkId in unavailable) docForWatermarkId = null
             if (docForSignatureId in unavailable) docForSignatureId = null
             if (docForPageEditorId in unavailable) docForPageEditorId = null
+            if (docForWordExportId in unavailable) docForWordExportId = null
             if (docForPinSetupId in unavailable) docForPinSetupId = null
             if (state.quickOcrSourceDocId in unavailable) vm.clearQuickOcr()
+            if (studioSession?.editingExistingDocId in unavailable) vm.cancelStudioSession()
             if (pendingLockChallenge?.remainingLockedDocs?.any { it.id in unavailable } == true) {
                 pendingLockChallenge = null
             }
@@ -585,12 +602,23 @@ internal fun BestScanAppHost(
         watermarkDoc,
         signatureDoc,
         pageEditorDoc,
+        wordExportDoc,
         ocrSourceDoc,
+        studioEditingDoc,
         state.sessionUnlockedDocIds,
         state.inconsistentProtectionDocIds
     ) {
         LockPolicy.unauthorizedLockedDocs(
-            candidates = listOf(activeDoc, shareDoc, watermarkDoc, signatureDoc, pageEditorDoc, ocrSourceDoc),
+            candidates = listOf(
+                activeDoc,
+                shareDoc,
+                watermarkDoc,
+                signatureDoc,
+                pageEditorDoc,
+                wordExportDoc,
+                ocrSourceDoc,
+                studioEditingDoc
+            ),
             sessionUnlockedDocIds = state.sessionUnlockedDocIds,
             unavailableDocIds = state.inconsistentProtectionDocIds
         )
@@ -607,7 +635,9 @@ internal fun BestScanAppHost(
                     if (docForWatermarkId in idsToClearOnCancel) docForWatermarkId = null
                     if (docForSignatureId in idsToClearOnCancel) docForSignatureId = null
                     if (docForPageEditorId in idsToClearOnCancel) docForPageEditorId = null
+                    if (docForWordExportId in idsToClearOnCancel) docForWordExportId = null
                     if (state.quickOcrSourceDocId in idsToClearOnCancel) vm.clearQuickOcr()
+                    if (studioSession?.editingExistingDocId in idsToClearOnCancel) vm.cancelStudioSession()
                 },
                 onAllUnlocked = { /* Each verified doc is added to sessionUnlockedDocIds in PinDialog.onSuccess */ }
             )
@@ -617,13 +647,26 @@ internal fun BestScanAppHost(
     val authorizedActiveDoc = activeDoc?.takeIf {
         LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
     }
+    val authorizedStudioSession = studioSession?.takeIf { session ->
+        session.editingExistingDocId == null ||
+            (
+                studioEditingDoc != null &&
+                    LockPolicy.isAuthorizedInSession(
+                        studioEditingDoc,
+                        state.sessionUnlockedDocIds,
+                        state.inconsistentProtectionDocIds
+                    )
+                )
+    }
 
     // Protect locked-document screens, PIN entry, and Recent Apps previews with FLAG_SECURE
     val protectScreenContent = (authorizedActiveDoc?.isLocked == true) ||
+        (authorizedStudioSession != null && studioEditingDoc?.isLocked == true) ||
         (shareDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(shareDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (watermarkDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(watermarkDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (signatureDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(signatureDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (pageEditorDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(pageEditorDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
+        (wordExportDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(wordExportDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (ocrSourceDoc?.isLocked == true && state.quickOcrResult != null) ||
         pendingLockChallenge != null ||
         docForPinSetupId != null
@@ -639,7 +682,33 @@ internal fun BestScanAppHost(
         }
     }
 
-    if (authorizedActiveDoc != null) {
+    if (authorizedStudioSession != null) {
+        PostScanEditorScreen(
+            initialPageFiles = authorizedStudioSession.pageFiles,
+            initialTitle = authorizedStudioSession.initialTitle,
+            canRetake = authorizedStudioSession.canRetake,
+            isSaving = state.isBusy,
+            onCancel = { vm.cancelStudioSession() },
+            onRetake = {
+                vm.cancelStudioSession()
+                launchDocumentScanner(vm.pendingScanMode)
+            },
+            onComplete = { editedPages, title, shareAfterSave ->
+                vm.completeStudioSession(
+                    pages = editedPages,
+                    title = title,
+                    shareAfterSave = shareAfterSave,
+                    onSaved = { savedDoc, openShare ->
+                        scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
+                        if (openShare) {
+                            requireUnlocked(savedDoc) { shareSheetDocId = it.id }
+                        }
+                    },
+                    onError = ::showError
+                )
+            }
+        )
+    } else if (authorizedActiveDoc != null) {
         PdfViewerScreen(
             document = authorizedActiveDoc,
             sessionEpoch = state.sessionEpoch,
@@ -699,9 +768,13 @@ internal fun BestScanAppHost(
             onSaveLongImageToGallery = { requestStorageExport(PendingStorageAction.LONG_IMAGE_GALLERY, it) },
             onShareLongImage = ::shareLongImage,
             onSaveToDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, it) },
-            onDeleteDocument = { vm.deleteDocuments(setOf(it.id), ::showError) }
+            onDeleteDocument = { vm.deleteDocuments(setOf(it.id), ::showError) },
+            onOpenStudioEditor = { doc -> vm.openDocumentInStudio(doc, ::showError) }
         )
     } else {
+        BackHandler(enabled = state.selectedTab != 0) {
+            vm.selectTab(0)
+        }
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             floatingActionButton = {
@@ -805,7 +878,8 @@ internal fun BestScanAppHost(
                             documents = state.documents,
                             unavailableDocIds = state.inconsistentProtectionDocIds,
                             currentLanguage = state.language,
-                            onCycleLanguage = vm::cycleLanguage,
+                            languagePreference = state.languagePreference,
+                            onSelectLanguagePreference = vm::setLanguagePreference,
                             onSmartScan = { launchDocumentScanner(ScanModeRequest.DOCUMENT) },
                             onOpenToolsTab = { vm.selectTab(2) },
                             onOpenFilesTab = { vm.selectTab(1) },
@@ -1088,5 +1162,17 @@ internal fun BestScanAppHost(
 
     qrResultValue?.let { value ->
         QrResultDialog(rawValue = value, onDismiss = { qrResultValue = null })
+    }
+
+    wordExportDoc?.takeIf {
+        LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
+    }?.let { doc ->
+        WordExportModeDialog(
+            onDismiss = { docForWordExportId = null },
+            onSelectMode = { mode ->
+                docForWordExportId = null
+                performWordExportAndShare(doc, mode)
+            }
+        )
     }
 }

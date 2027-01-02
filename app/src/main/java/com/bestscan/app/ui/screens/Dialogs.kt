@@ -648,3 +648,54 @@ fun QrResultDialog(
         }
     )
 }
+
+@Composable
+fun WordExportModeDialog(
+    onDismiss: () -> Unit,
+    onSelectMode: (com.bestscan.app.util.WordExportMode) -> Unit
+) {
+    val s = LocalAppStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Description, contentDescription = null, tint = Color(0xFF2563EB)) },
+        title = { Text(s.wordModeTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ListItem(
+                    headlineContent = { Text(s.wordModeLayoutTitle, fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text(s.wordModeLayoutDesc, style = MaterialTheme.typography.bodySmall) },
+                    leadingContent = {
+                        Icon(
+                            Icons.Default.Image,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        onSelectMode(com.bestscan.app.util.WordExportMode.PRESERVE_LAYOUT_WITH_IMAGE)
+                    }
+                )
+                HorizontalDivider()
+                ListItem(
+                    headlineContent = { Text(s.wordModeTextOnlyTitle, fontWeight = FontWeight.SemiBold) },
+                    supportingContent = { Text(s.wordModeTextOnlyDesc, style = MaterialTheme.typography.bodySmall) },
+                    leadingContent = {
+                        Icon(
+                            Icons.Default.Description,
+                            contentDescription = null,
+                            tint = Color(0xFF2563EB)
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        onSelectMode(com.bestscan.app.util.WordExportMode.TEXT_ONLY)
+                    }
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
+        }
+    )
+}
+

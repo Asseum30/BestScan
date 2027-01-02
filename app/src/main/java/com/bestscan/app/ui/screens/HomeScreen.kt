@@ -20,8 +20,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FolderOpen
@@ -34,7 +36,10 @@ import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.AppLanguagePreference
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.PdfTools
@@ -66,7 +72,8 @@ fun HomeTab(
     documents: List<ScannedDocument>,
     unavailableDocIds: Set<String> = emptySet(),
     currentLanguage: AppLanguage,
-    onCycleLanguage: () -> Unit,
+    languagePreference: AppLanguagePreference = AppLanguagePreference.System,
+    onSelectLanguagePreference: (AppLanguagePreference) -> Unit,
     onSmartScan: () -> Unit,
     onOpenToolsTab: () -> Unit,
     onOpenFilesTab: () -> Unit,
@@ -81,6 +88,7 @@ fun HomeTab(
 ) {
     val s = LocalAppStrings.current
     var searchQuery by remember { mutableStateOf("") }
+    var showLanguageMenu by remember { mutableStateOf(false) }
 
     val filtered = remember(documents, searchQuery) {
         if (searchQuery.isBlank()) documents
@@ -96,7 +104,7 @@ fun HomeTab(
             .background(MaterialTheme.colorScheme.background),
         contentPadding = PaddingValues(bottom = 96.dp)
     ) {
-        // Top Search Bar + Quick Language Switcher
+        // Top Search Bar + Language Picker Dropdown
         item {
             Row(
                 modifier = Modifier
@@ -122,27 +130,100 @@ fun HomeTab(
                     modifier = Modifier.weight(1f)
                 )
 
-                Surface(
-                    onClick = onCycleLanguage,
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                Box {
+                    Surface(
+                        onClick = { showLanguageMenu = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
-                        Icon(
-                            Icons.Default.Language,
-                            contentDescription = s.languageSetting,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Language,
+                                contentDescription = s.languageSetting,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = currentLanguage.code.uppercase(),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Icon(
+                                Icons.Default.ArrowDropDown,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showLanguageMenu,
+                        onDismissRequest = { showLanguageMenu = false }
+                    ) {
+                        val isAutoSelected = languagePreference == AppLanguagePreference.System
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        text = s.languageAuto,
+                                        fontWeight = if (isAutoSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                    if (isAutoSelected) {
+                                        Text(
+                                            text = currentLanguage.nativeName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            },
+                            trailingIcon = if (isAutoSelected) {
+                                {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                showLanguageMenu = false
+                                onSelectLanguagePreference(AppLanguagePreference.System)
+                            }
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = currentLanguage.code.uppercase(),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold
-                        )
+                        HorizontalDivider()
+                        AppLanguage.entries.forEach { lang ->
+                            val isSelected = languagePreference == AppLanguagePreference.Manual(lang)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = lang.nativeName,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    showLanguageMenu = false
+                                    onSelectLanguagePreference(AppLanguagePreference.Manual(lang))
+                                }
+                            )
+                        }
                     }
                 }
             }
