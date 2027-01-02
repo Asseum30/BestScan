@@ -247,13 +247,26 @@ class DocumentRepository(private val context: Context) {
             folders to docs
         }
 
-    private suspend fun cleanupUncommittedOutputs(vararg files: File?) {
-        files.filterNotNull().forEach { file ->
-            if (!store.isFileReferencedByIndexOrBackup(file.absolutePath) &&
-                !pinCrypto.journalReferencedPaths().contains(file.absolutePath)
-            ) {
-                runCatching { file.delete() }
-            }
+    /**
+     * Deletes ONLY newly created, uncommitted candidate output files positively owned by
+     * the current transaction.
+     *
+     * On a brand-new library with neither `metadata.json` nor `metadata.json.bak`, the
+     * conservative missing-index rule returns `null` from [MetadataStore.referencedFilePaths]
+     * so pre-existing unindexed files are NEVER deleted. Because callers here pass ONLY
+     * fresh UUID-stamped candidate files created by THIS uncommitted call, those owned
+     * candidates can be removed safely even when `!store.hasAnyIndexFile()`, while still
+     * respecting any existing index reference or PIN recovery journal entry and never
+     * touching unrelated pre-existing files on disk.
+     */
+    private suspend fun cleanupUncommittedOutputs(vararg ownedCandidateFiles: File?) {
+        val indexExists = store.hasAnyIndexFile()
+        val journalRefs = pinCrypto.journalReferencedPaths()
+        ownedCandidateFiles.filterNotNull().forEach { file ->
+            val path = file.absolutePath
+            if (journalRefs.contains(path)) return@forEach
+            if (indexExists && store.isFileReferencedByIndexOrBackup(path)) return@forEach
+            runCatching { file.delete() }
         }
     }
 
@@ -526,12 +539,7 @@ class DocumentRepository(private val context: Context) {
                     }
                     DocumentBatchResult(updatedDoc, outcome.succeededCount, outcome.failedCount)
                 } else {
-                    if (!store.isFileReferencedByIndexOrBackup(newPdf.absolutePath)) {
-                        runCatching { newPdf.delete() }
-                    }
-                    if (hasThumb && !store.isFileReferencedByIndexOrBackup(newThumbFile.absolutePath)) {
-                        runCatching { newThumbFile.delete() }
-                    }
+                    cleanupUncommittedOutputs(newPdf, if (hasThumb) newThumbFile else null)
                     null
                 }
             }
@@ -670,12 +678,7 @@ class DocumentRepository(private val context: Context) {
                         }
                         updated
                     } else {
-                        if (!store.isFileReferencedByIndexOrBackup(newPdf.absolutePath)) {
-                            runCatching { newPdf.delete() }
-                        }
-                        if (hasThumb && !store.isFileReferencedByIndexOrBackup(newThumbFile.absolutePath)) {
-                            runCatching { newThumbFile.delete() }
-                        }
+                        cleanupUncommittedOutputs(newPdf, if (hasThumb) newThumbFile else null)
                         null
                     }
                 }

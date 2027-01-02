@@ -293,4 +293,153 @@ class MissingIndexAndroidTest {
         assertFalse("Explicitly emptied library must not trigger missing-index recovery", reloaded.hasUnindexedLibraryFiles)
         assertFalse(File(docs, "recovery_unindexed.json").exists())
     }
+
+    @Test
+    fun firstScanFailureOnFreshLibrary_cleansUpCandidatePdfWithoutMissingIndexNoticeAndAllowsRetry() = runBlocking {
+        // Entirely fresh library: neither metadata.json nor metadata.json.bak exists, zero files on disk
+        assertTrue(docs.listFiles().orEmpty().isEmpty())
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as android.app.Application
+        val draftsDir = tmp.newFolder("studio_drafts_fresh")
+        val prefsName = "test_prefs_fresh_${java.util.UUID.randomUUID()}"
+        val isolatedRepo = DocumentRepository(context)
+        val vm = com.bestscan.app.viewmodel.BestScanViewModel(
+            application = app,
+            savedStateHandle = androidx.lifecycle.SavedStateHandle(),
+            repository = isolatedRepo,
+            prefs = PreferencesManager(app, prefsName, syncSystemPerAppLocale = false),
+            studioDraftStore = StudioDraftStore(draftsDir)
+        )
+        try {
+            val startWait = System.currentTimeMillis()
+            while (!vm.uiState.value.libraryLoaded && System.currentTimeMillis() - startWait < 8_000L) {
+                kotlinx.coroutines.delay(50L)
+            }
+            val scanImg = createTempJpeg("fresh_first_scan.jpg", Color.MAGENTA)
+            vm.pendingScanMode = com.bestscan.app.viewmodel.ScanModeRequest.DOCUMENT
+            vm.handleScanResult(null, 1, listOf(scanImg), { _, _, _ -> }, {})
+            val stageWait = System.currentTimeMillis()
+            while (vm.uiState.value.studioSession == null && System.currentTimeMillis() - stageWait < 8_000L) {
+                kotlinx.coroutines.delay(50L)
+            }
+            assertNotNull("Studio draft must be staged", vm.uiState.value.studioSession)
+
+            // Inject ENOSPC after PDF creation on the very first save (no metadata.json / .bak yet!)
+            isolatedRepo.onOutputCreatedForTest = { throw java.io.IOException("ENOSPC: No space left on device") }
+            val failLatch = java.util.concurrent.CountDownLatch(1)
+            val errKind = java.util.concurrent.atomic.AtomicReference<com.bestscan.app.domain.OperationErrorKind?>(null)
+            vm.completeStudioSession(
+                shareAfterSave = false,
+                onSaved = { _, _ -> failLatch.countDown() },
+                onError = { errKind.set(it); failLatch.countDown() }
+            )
+            assertTrue(failLatch.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            isolatedRepo.onOutputCreatedForTest = null
+
+            assertEquals(com.bestscan.app.domain.OperationErrorKind.LOW_STORAGE, errKind.get())
+            val remainingPdfs = docs.listFiles()?.filter { it.isFile && it.extension.equals("pdf", true) }.orEmpty()
+            val remainingThumbs = docs.listFiles()?.filter { it.isFile && it.name.startsWith("thumb_") }.orEmpty()
+            assertEquals("Failed first scan must leave ZERO unindexed PDFs", 0, remainingPdfs.size)
+            assertEquals("Failed first scan must leave ZERO orphan thumbnails", 0, remainingThumbs.size)
+            assertFalse("Failed first scan must NOT trigger missing-index recovery", isolatedRepo.hasUnindexedLibraryFiles)
+            assertFalse("recovery_unindexed.json must NOT be created", File(docs, "recovery_unindexed.json").exists())
+            assertFalse(vm.uiState.value.missingIndexRecoveryRequired)
+            assertNotNull("User's Studio draft must remain open for retry", vm.uiState.value.studioSession)
+
+            // Retry save cleanly -> succeeds with 1 document and zero recovery warnings
+            val retryLatch = java.util.concurrent.CountDownLatch(1)
+            val savedDoc = java.util.concurrent.atomic.AtomicReference<ScannedDocument?>(null)
+            vm.completeStudioSession(
+                shareAfterSave = false,
+                onSaved = { doc, _ -> savedDoc.set(doc); retryLatch.countDown() },
+                onError = { retryLatch.countDown() }
+            )
+            assertTrue(retryLatch.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            assertNotNull("Retry after first-scan failure must succeed", savedDoc.get())
+            assertEquals(1, isolatedRepo.loadDocuments().size)
+            assertFalse(isolatedRepo.hasUnindexedLibraryFiles)
+        } finally {
+            app.deleteSharedPreferences(prefsName)
+        }
+    }
+
+    @Test
+    fun firstScanFailureWithGenuinePreExistingUnindexedPdf_preservesUnindexedFileAndCleansOnlyCandidate() = runBlocking {
+        // Place a genuine pre-existing unindexed PDF in docsDir with NO metadata.json and NO metadata.json.bak
+        val genuineUnindexed = File(docs, "BestScan_PreExisting_User.pdf")
+        val pdf = PdfDocument()
+        try {
+            val page = pdf.startPage(PdfDocument.PageInfo.Builder(250, 350, 1).create())
+            page.canvas.drawColor(Color.LTGRAY)
+            pdf.finishPage(page)
+            genuineUnindexed.outputStream().use { pdf.writeTo(it) }
+        } finally {
+            pdf.close()
+        }
+        val genuineBytes = genuineUnindexed.readBytes()
+        assertTrue(genuineBytes.isNotEmpty())
+        assertFalse(File(docs, "metadata.json").exists())
+        assertFalse(File(docs, "metadata.json.bak").exists())
+
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as android.app.Application
+        val draftsDir = tmp.newFolder("studio_drafts_preexisting")
+        val prefsName = "test_prefs_preexisting_${java.util.UUID.randomUUID()}"
+        val isolatedRepo = DocumentRepository(context)
+        val vm = com.bestscan.app.viewmodel.BestScanViewModel(
+            application = app,
+            savedStateHandle = androidx.lifecycle.SavedStateHandle(),
+            repository = isolatedRepo,
+            prefs = PreferencesManager(app, prefsName, syncSystemPerAppLocale = false),
+            studioDraftStore = StudioDraftStore(draftsDir)
+        )
+        try {
+            val startWait = System.currentTimeMillis()
+            while (!vm.uiState.value.libraryLoaded && System.currentTimeMillis() - startWait < 8_000L) {
+                kotlinx.coroutines.delay(50L)
+            }
+            assertTrue("Genuine pre-existing unindexed PDF must trigger recovery", isolatedRepo.hasUnindexedLibraryFiles)
+
+            val scanImg = createTempJpeg("scan_alongside_unindexed.jpg", Color.GREEN)
+            vm.pendingScanMode = com.bestscan.app.viewmodel.ScanModeRequest.DOCUMENT
+            vm.handleScanResult(null, 1, listOf(scanImg), { _, _, _ -> }, {})
+            val stageWait = System.currentTimeMillis()
+            while (vm.uiState.value.studioSession == null && System.currentTimeMillis() - stageWait < 8_000L) {
+                kotlinx.coroutines.delay(50L)
+            }
+            assertNotNull(vm.uiState.value.studioSession)
+
+            // Inject ENOSPC after candidate PDF creation -> must delete ONLY candidate, NOT genuineUnindexed!
+            isolatedRepo.onOutputCreatedForTest = { throw java.io.IOException("ENOSPC: No space left on device") }
+            val failLatch = java.util.concurrent.CountDownLatch(1)
+            vm.completeStudioSession(
+                shareAfterSave = false,
+                onSaved = { _, _ -> failLatch.countDown() },
+                onError = { failLatch.countDown() }
+            )
+            assertTrue(failLatch.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            isolatedRepo.onOutputCreatedForTest = null
+
+            val remainingPdfs = docs.listFiles()?.filter { it.isFile && it.extension.equals("pdf", true) }.orEmpty()
+            assertEquals("Only the genuine pre-existing unindexed PDF should remain", listOf(genuineUnindexed.name), remainingPdfs.map { it.name })
+            assertTrue("Genuine pre-existing unindexed PDF bytes must be untouched", genuineBytes.contentEquals(genuineUnindexed.readBytes()))
+            assertTrue("Missing-index recovery must stay active for the genuine file", isolatedRepo.hasUnindexedLibraryFiles)
+            assertNotNull("Draft must remain available for retry", vm.uiState.value.studioSession)
+
+            // Retry succeeds: 1 new indexed doc + genuine pre-existing unindexed PDF still preserved & flagged!
+            val retryLatch = java.util.concurrent.CountDownLatch(1)
+            val savedDoc = java.util.concurrent.atomic.AtomicReference<ScannedDocument?>(null)
+            vm.completeStudioSession(
+                shareAfterSave = false,
+                onSaved = { doc, _ -> savedDoc.set(doc); retryLatch.countDown() },
+                onError = { retryLatch.countDown() }
+            )
+            assertTrue(retryLatch.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            assertNotNull(savedDoc.get())
+            assertEquals(1, isolatedRepo.loadDocuments().size)
+            assertTrue(genuineUnindexed.isFile)
+            assertTrue(genuineBytes.contentEquals(genuineUnindexed.readBytes()))
+            assertTrue(isolatedRepo.hasUnindexedLibraryFiles)
+        } finally {
+            app.deleteSharedPreferences(prefsName)
+        }
+    }
 }
