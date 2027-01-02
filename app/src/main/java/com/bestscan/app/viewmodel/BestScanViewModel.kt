@@ -66,6 +66,8 @@ data class BestScanUiState(
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val metadataCorrupted: Boolean = false,
     val missingIndexRecoveryRequired: Boolean = false,
+    val unindexedRecoveryFileCount: Int = 0,
+    val recoveryNoticeDismissedForSession: Boolean = false,
     val failedEncryptionMigrationCount: Int = 0,
     val pendingPinRecoveryCount: Int = 0,
     val inconsistentProtectionDocIds: Set<String> = emptySet(),
@@ -207,6 +209,12 @@ class BestScanViewModel internal constructor(
                 sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
                 metadataCorrupted = repository.hasCorruptedMetadata,
                 missingIndexRecoveryRequired = repository.hasUnindexedLibraryFiles,
+                unindexedRecoveryFileCount = repository.unindexedRecoveryFileCount,
+                recoveryNoticeDismissedForSession = if (!repository.hasUnindexedLibraryFiles) {
+                    false
+                } else {
+                    state.recoveryNoticeDismissedForSession
+                },
                 failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
                 pendingPinRecoveryCount = repository.pendingPinRecoveryCount,
                 inconsistentProtectionDocIds = inconsistentIds,
@@ -214,6 +222,15 @@ class BestScanViewModel internal constructor(
                 quickOcrSourceDocId = if (clearOcr) null else state.quickOcrSourceDocId
             )
         }
+    }
+
+    /**
+     * Temporarily hides the missing-index recovery banner for the current in-memory session only.
+     * Never deletes `recovery_unindexed.json`; the notice automatically reappears on restart
+     * or process recreation until verified resolution clears the persistent marker.
+     */
+    fun dismissMissingIndexNoticeForSession() {
+        _uiState.update { it.copy(recoveryNoticeDismissedForSession = true) }
     }
 
     fun isBlockedForRecovery(docId: String?): Boolean =

@@ -30,6 +30,12 @@ sealed class StorageReadResult<out T> {
     ) : StorageReadResult<Nothing>()
 }
 
+data class UnindexedRecoveryState(
+    val hasUnresolvedFiles: Boolean = false,
+    val unresolvedFilePaths: Set<String> = emptySet(),
+    val unresolvedDocumentCount: Int = 0
+)
+
 /**
  * Crash-safe, concurrency-safe JSON store for BestScan metadata and folders:
  * - Serializes all read/write/modify operations with a Kotlin Mutex.
@@ -47,6 +53,9 @@ sealed class StorageReadResult<out T> {
  * - Automatically recovers from `.bak` if primary is missing or damaged WITHOUT overwriting
  *   the valid `.bak` with corrupted primary data (supports repeated consecutive recoveries).
  * - Refuses to overwrite primary/backup files if both fail to parse, preventing total data loss.
+ * - Persists an atomic `recovery_unindexed.json` marker whenever existing document files are
+ *   detected with both primary and backup indexes absent, preserving the recovery state across
+ *   subsequent restarts and future healthy document writes until verified resolution.
  */
 class MetadataStore(private val baseDir: File) {
 
@@ -55,6 +64,7 @@ class MetadataStore(private val baseDir: File) {
     private val metadataFile: File get() = File(baseDir, "metadata.json")
     private val metadataBackup: File get() = File(baseDir, "metadata.json.bak")
     private val metadataSyncMarker: File get() = File(baseDir, "metadata.sync.pending")
+    private val unindexedRecoveryMarker: File get() = File(baseDir, "recovery_unindexed.json")
     private val foldersFile: File get() = File(baseDir, "folders.json")
     private val foldersBackup: File get() = File(baseDir, "folders.json.bak")
 
@@ -138,13 +148,134 @@ class MetadataStore(private val baseDir: File) {
     fun hasAnyIndexFile(): Boolean = metadataFile.exists() || metadataBackup.exists()
 
     /**
-     * Returns true if [filePath] is referenced by either `metadata.json` or `metadata.json.bak`,
-     * or conservatively returns true if no trusted index exists, either existing file cannot be
-     * parsed cleanly, or a backup sync repair is still pending.
+     * Detects, persists, and reconciles unindexed document files when both `metadata.json` and
+     * `metadata.json.bak` are missing. The resulting `recovery_unindexed.json` marker persists
+     * across restarts, process death, and future healthy document creation until every recorded
+     * file is either referenced by a verified index or no longer exists on disk.
+     */
+    suspend fun reconcileUnindexedRecoveryMarker(
+        inFlightPaths: Set<String> = emptySet()
+    ): UnindexedRecoveryState = mutex.withLock {
+        val markerExists = unindexedRecoveryMarker.isFile
+        val existingRecorded: Set<String>? = if (markerExists) {
+            readUnindexedMarkerPathsLocked()
+        } else {
+            emptySet()
+        }
+
+        // Fail-safe: if the marker file exists on disk but is corrupted/unreadable, keep recovery active
+        if (existingRecorded == null) {
+            val fallbackCount = scanDocumentArtifactsOnDiskLocked(inFlightPaths)
+                .count { it.lowercase().endsWith(".pdf") }
+                .coerceAtLeast(1)
+            return@withLock UnindexedRecoveryState(
+                hasUnresolvedFiles = true,
+                unresolvedFilePaths = emptySet(),
+                unresolvedDocumentCount = fallbackCount
+            )
+        }
+
+        val combined = LinkedHashSet<String>(existingRecorded)
+        if (!hasAnyIndexFile()) {
+            combined.addAll(scanDocumentArtifactsOnDiskLocked(inFlightPaths))
+        }
+
+        if (combined.isEmpty()) {
+            if (markerExists) {
+                runCatching { unindexedRecoveryMarker.delete() }
+            }
+            return@withLock UnindexedRecoveryState()
+        }
+
+        val trustedRefs = if (hasAnyIndexFile()) collectReferencedPathsLocked() else null
+        val remaining = combined.filterTo(LinkedHashSet()) { path ->
+            val file = File(path)
+            file.isFile && (trustedRefs == null || !trustedRefs.contains(path))
+        }
+
+        if (remaining.isEmpty()) {
+            // Verified resolution: every previously unindexed file is now indexed or gone.
+            if (markerExists) {
+                runCatching { unindexedRecoveryMarker.delete() }
+            }
+            return@withLock UnindexedRecoveryState()
+        }
+
+        if (!markerExists || remaining != existingRecorded) {
+            writeUnindexedMarkerSafelyLocked(remaining)
+        }
+
+        val pdfCount = remaining.count { it.lowercase().endsWith(".pdf") }
+        val docCount = if (pdfCount > 0) pdfCount else remaining.size
+        UnindexedRecoveryState(
+            hasUnresolvedFiles = true,
+            unresolvedFilePaths = remaining.toSet(),
+            unresolvedDocumentCount = docCount
+        )
+    }
+
+    private fun scanDocumentArtifactsOnDiskLocked(inFlightPaths: Set<String>): Set<String> {
+        val files = baseDir.listFiles() ?: return emptySet()
+        val found = LinkedHashSet<String>()
+        for (file in files) {
+            if (!file.isFile || inFlightPaths.contains(file.absolutePath)) continue
+            val lower = file.name.lowercase()
+            if (lower.endsWith(".tmp")) continue
+            val isDocArtifact = lower.endsWith(".pdf") ||
+                (lower.startsWith("thumb_") && lower.endsWith(".jpg")) ||
+                (lower.startsWith("pin_tx_") && lower.endsWith(".json"))
+            if (isDocArtifact) {
+                found.add(file.absolutePath)
+            }
+        }
+        return found
+    }
+
+    private fun readUnindexedMarkerPathsLocked(): Set<String>? = try {
+        val obj = JSONObject(unindexedRecoveryMarker.readText(Charsets.UTF_8))
+        val array = obj.getJSONArray("files")
+        val set = LinkedHashSet<String>(array.length())
+        for (i in 0 until array.length()) {
+            val path = array.optString(i, "")
+            if (path.isNotBlank()) set.add(path)
+        }
+        set
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun writeUnindexedMarkerSafelyLocked(paths: Set<String>) {
+        runCatching {
+            if (!baseDir.exists() && !baseDir.mkdirs()) return
+            val payload = JSONObject().apply {
+                put("version", 1)
+                put("updatedAt", System.currentTimeMillis())
+                put("files", JSONArray(paths.sorted()))
+            }.toString()
+            val tmp = File(baseDir, "${unindexedRecoveryMarker.name}.tmp")
+            try {
+                writeAndSync(tmp, payload.toByteArray(Charsets.UTF_8))
+                // Verify round-trip parse before swapping into place
+                JSONObject(tmp.readText(Charsets.UTF_8)).getJSONArray("files")
+                replaceAtomically(tmp, unindexedRecoveryMarker)
+            } finally {
+                if (tmp.isFile) runCatching { tmp.delete() }
+            }
+        }
+    }
+
+    /**
+     * Returns true if [filePath] is referenced by `metadata.json`, `metadata.json.bak`, or
+     * `recovery_unindexed.json`, or conservatively returns true if no trusted index exists,
+     * either existing file cannot be parsed cleanly, or a backup sync repair is still pending.
      * Callers MUST verify this returns false before deleting replaced PDF/thumbnail generations.
      */
     suspend fun isFileReferencedByIndexOrBackup(filePath: String): Boolean = mutex.withLock {
         if (isBackupSyncPending || metadataSyncMarker.exists()) return@withLock true
+        if (unindexedRecoveryMarker.isFile) {
+            val recorded = readUnindexedMarkerPathsLocked() ?: return@withLock true
+            if (recorded.contains(filePath)) return@withLock true
+        }
         val refs = collectReferencedPathsLocked() ?: return@withLock true
         refs.contains(filePath)
     }
@@ -156,7 +287,12 @@ class MetadataStore(private val baseDir: File) {
      */
     suspend fun referencedFilePaths(): Set<String>? = mutex.withLock {
         if (isBackupSyncPending || metadataSyncMarker.exists()) return@withLock null
-        collectReferencedPathsLocked()
+        val refs = collectReferencedPathsLocked() ?: return@withLock null
+        if (unindexedRecoveryMarker.isFile) {
+            val recorded = readUnindexedMarkerPathsLocked() ?: return@withLock null
+            return@withLock refs + recorded
+        }
+        refs
     }
 
     private fun collectReferencedPathsLocked(): Set<String>? {

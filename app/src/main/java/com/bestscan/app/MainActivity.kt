@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
@@ -37,8 +38,11 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -62,7 +66,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -210,15 +216,6 @@ internal fun BestScanAppHost(
     LaunchedEffect(state.metadataCorrupted) {
         if (state.metadataCorrupted) {
             snackbarHostState.showSnackbar(s.errorMetadataCorrupted)
-        }
-    }
-
-    LaunchedEffect(state.missingIndexRecoveryRequired) {
-        if (state.missingIndexRecoveryRequired) {
-            snackbarHostState.showSnackbar(
-                message = s.errorMissingIndexRecovery,
-                duration = SnackbarDuration.Long
-            )
         }
     }
 
@@ -754,6 +751,53 @@ internal fun BestScanAppHost(
                     .padding(innerPadding)
             ) {
                 if (state.isBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+
+                if (state.missingIndexRecoveryRequired && !state.recoveryNoticeDismissedForSession) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = String.format(
+                                        Locale.getDefault(),
+                                        s.missingIndexBannerTitle,
+                                        state.unindexedRecoveryFileCount.coerceAtLeast(1)
+                                    ),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = vm::dismissMissingIndexNoticeForSession) {
+                                    Text(
+                                        text = s.dismiss,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                            Text(
+                                text = s.errorMissingIndexRecovery,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
 
                 Box(modifier = Modifier.weight(1f)) {
                     when (state.selectedTab) {

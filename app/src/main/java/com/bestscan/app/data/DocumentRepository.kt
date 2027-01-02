@@ -78,6 +78,14 @@ class DocumentRepository(private val context: Context) {
     var hasUnindexedLibraryFiles: Boolean = false
         private set
 
+    @Volatile
+    var unindexedRecoveryFileCount: Int = 0
+        private set
+
+    @Volatile
+    var unindexedRecoveryPaths: Set<String> = emptySet()
+        private set
+
     // Package-internal hook strictly for deterministic concurrency regression tests (null in production).
     @Volatile
     internal var onOutputCreatedForTest: (suspend (File) -> Unit)? = null
@@ -94,15 +102,12 @@ class DocumentRepository(private val context: Context) {
     private fun isNonEmptyFile(file: File?): Boolean =
         file != null && file.isFile && file.length() > 0L
 
-    private fun hasUnindexedDiskFiles(): Boolean {
-        val files = docsDir.listFiles() ?: return false
-        return files.any { file ->
-            if (!file.isFile || inFlightOutputPaths.contains(file.absolutePath)) return@any false
-            val name = file.name.lowercase(Locale.US)
-            name.endsWith(".pdf") ||
-                (name.startsWith("thumb_") && name.endsWith(".jpg")) ||
-                (name.startsWith("pin_tx_") && name.endsWith(".json"))
-        }
+    private suspend fun refreshUnindexedRecoveryState(): UnindexedRecoveryState {
+        val state = store.reconcileUnindexedRecoveryMarker(inFlightOutputPaths.toSet())
+        hasUnindexedLibraryFiles = state.hasUnresolvedFiles
+        unindexedRecoveryFileCount = state.unresolvedDocumentCount
+        unindexedRecoveryPaths = state.unresolvedFilePaths
+        return state
     }
 
     private suspend fun <T> withInFlightOutputs(vararg files: File, block: suspend () -> T): T {
@@ -148,26 +153,25 @@ class DocumentRepository(private val context: Context) {
      * verified `syncBackup = true` mutation or explicit deletion are ever removed.
      */
     suspend fun cleanupOrphanedFilesIfIdle() = withContext(Dispatchers.IO) {
-        // Refresh missing-index state without deleting any files on disk.
-        hasUnindexedLibraryFiles = !store.hasAnyIndexFile() && hasUnindexedDiskFiles()
+        // Refresh persistent missing-index marker state without deleting any files on disk.
+        refreshUnindexedRecoveryState()
     }
 
     /**
-     * Non-destructive library load: reconciles interrupted PIN transactions, migrates any
-     * legacy plaintext locked documents, detects unindexed library files when both indexes
-     * are missing, and returns authoritative metadata without ever deleting files from disk.
+     * Non-destructive library load: reconciles interrupted PIN transactions, persists/reconciles
+     * the missing-index recovery marker, migrates any legacy plaintext locked documents, and
+     * returns authoritative metadata without ever deleting or exposing unindexed files from disk.
      */
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
         val reconciliation = pinCrypto.reconcileInterruptedTransactions()
         pendingPinRecoveryCount = reconciliation.pendingCount
-        if (!store.hasAnyIndexFile() && hasUnindexedDiskFiles()) {
+        val unindexedState = refreshUnindexedRecoveryState()
+        if (!store.hasAnyIndexFile() && unindexedState.hasUnresolvedFiles) {
             // Existing document files lack a trusted index: preserve them untouched, never
-            // assume their lock state or expose them, and surface a recovery-required state.
-            hasUnindexedLibraryFiles = true
+            // assume their lock state or expose them, and keep the persistent recovery marker active.
             inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(emptyList())
             return@withContext emptyList()
         }
-        hasUnindexedLibraryFiles = false
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
@@ -177,6 +181,8 @@ class DocumentRepository(private val context: Context) {
                 // are reflected and obsolete pre-migration snapshots are never returned.
                 val latest = (store.readDocuments() as? StorageReadResult.Success)?.data ?: res.data
                 inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(latest)
+                // Re-reconcile marker after trusted read (clears marker only if all recorded files are now indexed)
+                refreshUnindexedRecoveryState()
                 latest
             }
             is StorageReadResult.Corrupted,
@@ -190,12 +196,11 @@ class DocumentRepository(private val context: Context) {
     suspend fun retryLegacyEncryptionMigration(): LegacyMigrationReport = withContext(Dispatchers.IO) {
         val reconciliation = pinCrypto.reconcileInterruptedTransactions()
         pendingPinRecoveryCount = reconciliation.pendingCount
-        if (!store.hasAnyIndexFile() && hasUnindexedDiskFiles()) {
-            hasUnindexedLibraryFiles = true
+        val unindexedState = refreshUnindexedRecoveryState()
+        if (!store.hasAnyIndexFile() && unindexedState.hasUnresolvedFiles) {
             inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(emptyList())
             return@withContext LegacyMigrationReport(failedDocIds = failedMigrationDocIds.toList())
         }
-        hasUnindexedLibraryFiles = false
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
@@ -203,6 +208,7 @@ class DocumentRepository(private val context: Context) {
                 pendingPinRecoveryCount = pinCrypto.pendingRecoveryCount() + if (store.isBackupSyncPending) 1 else 0
                 val latest = (store.readDocuments() as? StorageReadResult.Success)?.data ?: res.data
                 inconsistentProtectionDocIds = pinCrypto.inconsistentProtectionDocIds(latest)
+                refreshUnindexedRecoveryState()
                 report
             }
             is StorageReadResult.Corrupted,
@@ -285,6 +291,13 @@ class DocumentRepository(private val context: Context) {
                 folderId = folderId,
                 pinHash = pinHash
             )
+
+            // If both indexes were absent while older unindexed files already sit on disk,
+            // persist them in recovery_unindexed.json BEFORE creating a fresh metadata.json
+            // (current in-flight pdfFile/thumbFile are excluded automatically).
+            if (!store.hasAnyIndexFile()) {
+                refreshUnindexedRecoveryState()
+            }
 
             val res = store.mutateDocuments(syncBackup = true) { listOf(newDoc) + it }
             if (res is StorageReadResult.Success && isNonEmptyFile(pdfFile)) {

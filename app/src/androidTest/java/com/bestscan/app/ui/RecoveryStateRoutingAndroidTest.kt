@@ -213,4 +213,97 @@ class RecoveryStateRoutingAndroidTest {
         }
         assertEquals(healthyDoc.id, vm.uiState.value.activeDocumentId)
     }
+
+    @Test
+    fun missingIndexRecoveryBanner_persistsAfterNewWrites_dismissesTemporarilyAndReappearsAfterRecreation() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        PDFBoxResourceLoader.init(target)
+        val isolatedContext = object : ContextWrapper(target) {
+            override fun getFilesDir() = tmp.root
+            override fun getCacheDir() = File(tmp.root, "cache").apply { mkdirs() }
+        }
+        val docsDir = tmp.newFolder("documents")
+        val unindexedPdf = File(docsDir, "BestScan_Pages_lost.pdf")
+        createPdf(unindexedPdf, Color.LTGRAY)
+
+        // Step 1: Load with both indexes missing -> creates persistent recovery_unindexed.json marker
+        runBlocking {
+            val firstBoot = DocumentRepository(isolatedContext)
+            assertTrue(firstBoot.loadDocuments().isEmpty())
+            assertTrue(firstBoot.hasUnindexedLibraryFiles)
+
+            // Step 2: Create a brand-new healthy document while marker is active
+            val healthyPdf = File(docsDir, "BestScan_new_healthy.pdf")
+            createPdf(healthyPdf, Color.WHITE)
+            val healthyDoc = ScannedDocument(
+                id = "doc_new_healthy",
+                name = "Fresh Healthy Doc",
+                pdfPath = healthyPdf.absolutePath,
+                thumbnailPath = null,
+                pageCount = 1,
+                createdAt = 5_000L
+            )
+            assertTrue(
+                MetadataStore(docsDir).mutateDocuments(syncBackup = true) { listOf(healthyDoc) } is StorageReadResult.Success
+            )
+        }
+
+        // Step 3: Restart app UI after new healthy write -> banner MUST still appear AND be temporarily dismissible
+        val app = target.applicationContext as Application
+        val vm = BestScanViewModel(
+            application = app,
+            savedStateHandle = SavedStateHandle(),
+            repository = DocumentRepository(isolatedContext),
+            prefs = com.bestscan.app.data.PreferencesManager(
+                target,
+                "test_recovery_banner_${java.util.UUID.randomUUID()}",
+                syncSystemPerAppLocale = false
+            )
+        )
+        vm.setLanguage(AppLanguage.EN)
+
+        val strings = stringsFor(AppLanguage.EN)
+        composeRule.setContent {
+            BestScanTheme(language = AppLanguage.EN, themeMode = AppThemeMode.LIGHT) {
+                BestScanAppHost(activity = composeRule.activity, vm = vm)
+            }
+        }
+
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            vm.uiState.value.libraryLoaded && vm.uiState.value.missingIndexRecoveryRequired
+        }
+
+        val expectedTitle = String.format(java.util.Locale.getDefault(), strings.missingIndexBannerTitle, 1)
+        composeRule.onNodeWithText(expectedTitle).assertIsDisplayed()
+        composeRule.onNodeWithText(strings.errorMissingIndexRecovery).assertIsDisplayed()
+        composeRule.onNodeWithText(strings.dismiss).assertIsDisplayed()
+
+        // Temporary dismiss hides banner for this session WITHOUT deleting recovery_unindexed.json
+        composeRule.onNodeWithText(strings.dismiss).performClick()
+        composeRule.waitForIdle()
+        assertTrue(vm.uiState.value.recoveryNoticeDismissedForSession)
+        assertTrue(composeRule.onAllNodesWithText(expectedTitle).fetchSemanticsNodes().isEmpty())
+        assertTrue(File(docsDir, "recovery_unindexed.json").isFile)
+        assertTrue("Preserved unindexed PDF must remain untouched", unindexedPdf.isFile)
+
+        // Process recreation (new ViewModel instance): recovery notice automatically reappears!
+        val recreatedVm = BestScanViewModel(
+            application = app,
+            savedStateHandle = SavedStateHandle(),
+            repository = DocumentRepository(isolatedContext),
+            prefs = com.bestscan.app.data.PreferencesManager(
+                target,
+                "test_recovery_banner_recreated_${java.util.UUID.randomUUID()}",
+                syncSystemPerAppLocale = false
+            )
+        )
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            recreatedVm.uiState.value.libraryLoaded && recreatedVm.uiState.value.missingIndexRecoveryRequired
+        }
+        assertFalse(
+            "Temporary dismissal must NOT persist across process recreation",
+            recreatedVm.uiState.value.recoveryNoticeDismissedForSession
+        )
+        assertEquals(1, recreatedVm.uiState.value.unindexedRecoveryFileCount)
+    }
 }

@@ -129,6 +129,7 @@ class MissingIndexAndroidTest {
         }
 
         // Future write (importing a new healthy document) must STILL preserve the unindexed appended file
+        // AND keep the persistent recovery state active across subsequent restarts!
         val afterRestart = DocumentRepository(context)
         val newImg = createTempJpeg("fresh_after_missing_index.jpg", Color.GREEN)
         val created = afterRestart.importImagesAsDocument(listOf(newImg))
@@ -140,7 +141,89 @@ class MissingIndexAndroidTest {
         if (appendedThumb != null) {
             assertTrue("Previously unindexed thumbnail must survive future writes", appendedThumb.isFile)
         }
-        assertEquals(1, DocumentRepository(context).loadDocuments().size)
+        assertTrue("Persistent recovery marker file must exist", File(docs, "recovery_unindexed.json").isFile)
+
+        // Simulate process recreation / fresh restart AFTER new healthy document was created
+        val postWriteRestart = DocumentRepository(context)
+        val postWriteVisible = postWriteRestart.loadDocuments()
+        assertEquals("Healthy document must remain visible and usable", 1, postWriteVisible.size)
+        assertTrue(
+            "Recovery state MUST persist after creating a new document and restarting",
+            postWriteRestart.hasUnindexedLibraryFiles
+        )
+        assertTrue(postWriteRestart.unindexedRecoveryFileCount >= 1)
+    }
+
+    @Test
+    fun importingPdfDuringRecovery_keepsProtectedUnindexedFileInaccessibleAndMarkerPersistent() = runBlocking {
+        val doc = seed()
+        // Protect original document with a PIN & real Android Keystore encryption
+        val pinRes = repo.updateDocumentPin(doc.id, "2468")
+        assertTrue(pinRes is PinUpdateResult.Success)
+        val lockedPdf = File(doc.pdfPath)
+        val lockedBytes = lockedPdf.readBytes()
+        assertTrue(com.bestscan.app.util.DocumentCrypto.isEncrypted(lockedPdf))
+
+        // Delete both indexes
+        assertTrue(File(docs, "metadata.json").delete())
+        assertTrue(File(docs, "metadata.json.bak").delete())
+
+        // Restart detects unindexed encrypted file and NEVER exposes it
+        val restarted = DocumentRepository(context)
+        assertTrue(restarted.loadDocuments().isEmpty())
+        assertTrue(restarted.hasUnindexedLibraryFiles)
+        assertTrue(com.bestscan.app.util.DocumentCrypto.isEncrypted(lockedPdf))
+
+        // Create an external PDF to import during recovery
+        val externalPdf = File(tmp.root, "external_import.pdf")
+        val out = PdfDocument()
+        try {
+            val page = out.startPage(PdfDocument.PageInfo.Builder(200, 300, 1).create())
+            page.canvas.drawColor(Color.YELLOW)
+            out.finishPage(page)
+            externalPdf.outputStream().use { out.writeTo(it) }
+        } finally {
+            out.close()
+        }
+        val imported = restarted.importPdfFile(Uri.fromFile(externalPdf), "Imported Healthy.pdf")
+        assertNotNull("Importing a new PDF during recovery must succeed", imported)
+
+        // Restart again: imported healthy doc is visible, protected unindexed file stays hidden & encrypted,
+        // and the persistent recovery warning remains active!
+        val restartedAgain = DocumentRepository(context)
+        val visible = restartedAgain.loadDocuments()
+        assertEquals(1, visible.size)
+        assertEquals("Imported Healthy", visible.single().name)
+        assertTrue(restartedAgain.hasUnindexedLibraryFiles)
+        assertTrue(lockedPdf.isFile)
+        assertTrue(lockedBytes.contentEquals(lockedPdf.readBytes()))
+        assertTrue(com.bestscan.app.util.DocumentCrypto.isEncrypted(lockedPdf))
+    }
+
+    @Test
+    fun verifiedBackupResolution_clearsPersistentRecoveryMarker() = runBlocking {
+        val doc = seed()
+        val saved = checkNotNull(repo.saveEditedPagesDocument(doc, listOf(1, 0), false))
+        val backupBytes = File(docs, "metadata.json.bak").readBytes()
+
+        // Remove both indexes -> restart persists recovery_unindexed.json
+        assertTrue(File(docs, "metadata.json").delete())
+        assertTrue(File(docs, "metadata.json.bak").delete())
+
+        val missingRepo = DocumentRepository(context)
+        assertTrue(missingRepo.loadDocuments().isEmpty())
+        assertTrue(missingRepo.hasUnindexedLibraryFiles)
+        assertTrue(File(docs, "recovery_unindexed.json").isFile)
+
+        // Restore verified backup -> restart recovers document and clears recovery marker
+        File(docs, "metadata.json.bak").writeBytes(backupBytes)
+        val recoveredRepo = DocumentRepository(context)
+        val visible = recoveredRepo.loadDocuments()
+        assertEquals(1, visible.size)
+        assertEquals(saved.pdfPath, visible.single().pdfPath)
+        assertFalse("Verified recovery must clear missing-index recovery state", recoveredRepo.hasUnindexedLibraryFiles)
+        assertEquals(0, recoveredRepo.unindexedRecoveryFileCount)
+        assertFalse(File(docs, "recovery_unindexed.json").exists())
     }
 
     @Test
@@ -156,12 +239,16 @@ class MissingIndexAndroidTest {
         assertTrue(visible.isEmpty())
         assertFalse("Fresh install must not raise missing-index recovery", freshRepo.hasUnindexedLibraryFiles)
         assertFalse("Fresh install must not report metadata corruption", freshRepo.hasCorruptedMetadata)
+        assertFalse(File(docs, "recovery_unindexed.json").exists())
 
-        // First document creation on a fresh install succeeds normally
+        // First document creation on a fresh install succeeds normally without false recovery warning
         val firstImg = createTempJpeg("first_scan.jpg", Color.CYAN)
         val created = freshRepo.importImagesAsDocument(listOf(firstImg))
         assertNotNull(created)
-        assertEquals(1, DocumentRepository(context).loadDocuments().size)
+        val reloaded = DocumentRepository(context)
+        assertEquals(1, reloaded.loadDocuments().size)
+        assertFalse(reloaded.hasUnindexedLibraryFiles)
+        assertFalse(File(docs, "recovery_unindexed.json").exists())
     }
 
     @Test
@@ -204,5 +291,6 @@ class MissingIndexAndroidTest {
         val reloaded = DocumentRepository(context)
         assertTrue(reloaded.loadDocuments().isEmpty())
         assertFalse("Explicitly emptied library must not trigger missing-index recovery", reloaded.hasUnindexedLibraryFiles)
+        assertFalse(File(docs, "recovery_unindexed.json").exists())
     }
 }

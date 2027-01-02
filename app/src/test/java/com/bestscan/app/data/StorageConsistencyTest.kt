@@ -209,4 +209,58 @@ class StorageConsistencyTest {
         assertTrue("Explicit empty index should return an empty referenced set", refs != null && refs.isEmpty())
         assertFalse(store.isFileReferencedByIndexOrBackup(doc.pdfPath))
     }
+
+    @Test
+    fun unindexedRecoveryMarker_persistsAcrossNewHealthyWritesAndClearsOnVerifiedResolution() = runBlocking {
+        val unindexedPdf = File(tmp.root, "BestScan_Pages_lost.pdf").apply { writeText("%PDF lost") }
+        val inFlightPdf = File(tmp.root, "BestScan_inflight.pdf").apply { writeText("%PDF inflight") }
+        File(tmp.root, "scratch.pdf.tmp").writeText("temp")
+
+        // 1. Both indexes missing: detect unindexedPdf while ignoring in-flight and .tmp files
+        val detected = store.reconcileUnindexedRecoveryMarker(inFlightPaths = setOf(inFlightPdf.absolutePath))
+        assertTrue(detected.hasUnresolvedFiles)
+        assertEquals(1, detected.unresolvedDocumentCount)
+        assertTrue(detected.unresolvedFilePaths.contains(unindexedPdf.absolutePath))
+        assertFalse(detected.unresolvedFilePaths.contains(inFlightPdf.absolutePath))
+        assertTrue(File(tmp.root, "recovery_unindexed.json").isFile)
+
+        // 2. Creating a new healthy document writes metadata.json + .bak; marker MUST persist across restarts
+        val healthyPdf = File(tmp.root, "BestScan_healthy.pdf").apply { writeText("%PDF healthy") }
+        val healthyDoc = ScannedDocument("healthy", "Healthy", healthyPdf.absolutePath, null, 1, 2L)
+        assertTrue(store.mutateDocuments(syncBackup = true) { listOf(healthyDoc) } is StorageReadResult.Success)
+
+        val restartedStore = MetadataStore(tmp.root)
+        val afterRestart = restartedStore.reconcileUnindexedRecoveryMarker()
+        assertTrue("Recovery marker must persist after healthy writes and restart", afterRestart.hasUnresolvedFiles)
+        assertEquals(1, afterRestart.unresolvedDocumentCount)
+        assertTrue(restartedStore.isFileReferencedByIndexOrBackup(unindexedPdf.absolutePath))
+
+        // 3. Verified resolution (trusted index now references the unindexed PDF) clears the marker
+        val restoredDoc = ScannedDocument("restored", "Restored", unindexedPdf.absolutePath, null, 1, 1L)
+        assertTrue(restartedStore.mutateDocuments(syncBackup = true) { listOf(healthyDoc, restoredDoc) } is StorageReadResult.Success)
+        val resolved = restartedStore.reconcileUnindexedRecoveryMarker()
+        assertFalse("Verified resolution must clear recovery state", resolved.hasUnresolvedFiles)
+        assertEquals(0, resolved.unresolvedDocumentCount)
+        assertFalse(File(tmp.root, "recovery_unindexed.json").exists())
+    }
+
+    @Test
+    fun corruptedRecoveryMarker_failsSafeAndPreservesRecoveryState() = runBlocking {
+        val unindexedPdf = File(tmp.root, "BestScan_Pages_safe.pdf").apply { writeText("%PDF safe") }
+        File(tmp.root, "recovery_unindexed.json").writeText("{truncated_corrupt_marker")
+
+        val state = store.reconcileUnindexedRecoveryMarker()
+        assertTrue("Corrupted recovery marker must fail safe and keep recovery active", state.hasUnresolvedFiles)
+        assertTrue(store.isFileReferencedByIndexOrBackup(unindexedPdf.absolutePath))
+    }
+
+    @Test
+    fun missingIndexRecoveryBannerStrings_presentInAllSixLanguages() {
+        com.bestscan.app.i18n.AppLanguage.entries.forEach { lang ->
+            val strings = com.bestscan.app.i18n.stringsFor(lang)
+            assertTrue("${lang.code} missingIndexBannerTitle must contain %1\$d", strings.missingIndexBannerTitle.contains("%1\$d"))
+            assertTrue("${lang.code} errorMissingIndexRecovery must not be blank", strings.errorMissingIndexRecovery.isNotBlank())
+            assertTrue("${lang.code} dismiss must not be blank", strings.dismiss.isNotBlank())
+        }
+    }
 }
