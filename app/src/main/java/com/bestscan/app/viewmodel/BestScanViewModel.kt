@@ -1,6 +1,7 @@
 package com.bestscan.app.viewmodel
 
 import android.app.Application
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -15,6 +16,7 @@ import com.bestscan.app.domain.DocumentUseCases
 import com.bestscan.app.domain.OperationErrorKind
 import com.bestscan.app.domain.OperationResult
 import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.AppLanguagePreference
 import com.bestscan.app.i18n.AppThemeMode
 import com.bestscan.app.model.DocumentFolder
 import com.bestscan.app.model.ScannedDocument
@@ -59,7 +61,8 @@ data class BestScanUiState(
     val sessionEpoch: Long = 1L,
     val libraryLoaded: Boolean = false,
     val isBusy: Boolean = false,
-    val language: AppLanguage = AppLanguage.AR,
+    val language: AppLanguage = AppLanguage.EN,
+    val languagePreference: AppLanguagePreference = AppLanguagePreference.System,
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val metadataCorrupted: Boolean = false,
     val missingIndexRecoveryRequired: Boolean = false,
@@ -95,13 +98,14 @@ data class BestScanUiState(
 class BestScanViewModel internal constructor(
     application: Application,
     private val savedStateHandle: SavedStateHandle,
-    val repository: DocumentRepository
+    val repository: DocumentRepository,
+    private val prefs: PreferencesManager = PreferencesManager(application)
 ) : AndroidViewModel(application) {
 
     constructor(
         application: Application,
         savedStateHandle: SavedStateHandle
-    ) : this(application, savedStateHandle, DocumentRepository(application))
+    ) : this(application, savedStateHandle, DocumentRepository(application), PreferencesManager(application))
 
     companion object {
         private const val KEY_SELECTED_TAB = "selected_tab"
@@ -113,18 +117,20 @@ class BestScanViewModel internal constructor(
         private const val KEY_STORAGE_DOC_ID = "pending_storage_doc_id"
     }
 
-    private val prefs = PreferencesManager(application)
     val useCases = DocumentUseCases(application, repository)
 
     private val sessionAuth = SessionAuthorizationTracker(initiallyForeground = true)
     private val activeBusyCount = AtomicInteger(0)
+
+    private val initialLanguagePair = prefs.resolveLanguage()
 
     private val _uiState = MutableStateFlow(
         BestScanUiState(
             selectedTab = savedStateHandle.get<Int>(KEY_SELECTED_TAB) ?: 0,
             activeDocumentId = savedStateHandle.get<String>(KEY_ACTIVE_DOC_ID),
             sessionEpoch = sessionAuth.sessionEpoch,
-            language = prefs.getLanguage(),
+            language = initialLanguagePair.second,
+            languagePreference = initialLanguagePair.first,
             themeMode = prefs.getThemeMode()
         )
     )
@@ -328,15 +334,37 @@ class BestScanViewModel internal constructor(
         }
     }
 
+    fun setLanguagePreference(preference: AppLanguagePreference, configuration: Configuration? = null) {
+        prefs.setLanguagePreference(preference)
+        val (effectivePref, effectiveLang) = prefs.resolveLanguage(configuration)
+        _uiState.update { state ->
+            if (state.languagePreference == effectivePref && state.language == effectiveLang) {
+                state
+            } else {
+                state.copy(language = effectiveLang, languagePreference = effectivePref)
+            }
+        }
+    }
+
     fun setLanguage(language: AppLanguage) {
-        prefs.setLanguage(language)
-        _uiState.update { it.copy(language = language) }
+        setLanguagePreference(AppLanguagePreference.Manual(language))
+    }
+
+    fun refreshLanguageFromSystem(configuration: Configuration? = null) {
+        val (effectivePref, effectiveLang) = prefs.resolveLanguage(configuration)
+        _uiState.update { state ->
+            if (state.languagePreference == effectivePref && state.language == effectiveLang) {
+                state
+            } else {
+                state.copy(language = effectiveLang, languagePreference = effectivePref)
+            }
+        }
     }
 
     fun cycleLanguage() {
         val list = AppLanguage.entries
         val next = list[(list.indexOf(_uiState.value.language) + 1) % list.size]
-        setLanguage(next)
+        setLanguagePreference(AppLanguagePreference.Manual(next))
     }
 
     fun setThemeMode(mode: AppThemeMode) {

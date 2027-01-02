@@ -84,6 +84,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bestscan.app.i18n.AppLanguage
+import com.bestscan.app.i18n.LocalAppLanguage
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.model.ScannedDocument
 import com.bestscan.app.util.OcrHelper
@@ -115,6 +117,7 @@ fun PdfViewerScreen(
     onDeleteDocument: (ScannedDocument) -> Unit
 ) {
     val s = LocalAppStrings.current
+    val currentAppLanguage = LocalAppLanguage.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -314,7 +317,7 @@ fun PdfViewerScreen(
                     scope.launch {
                         isExtractingText = true
                         try {
-                            val preferArabic = java.util.Locale.getDefault().language == "ar" || s.navHome == "الرئيسية"
+                            val preferArabic = currentAppLanguage == AppLanguage.AR
                             val text = OcrHelper.extractTextFromPdf(
                                 context = context,
                                 pdfFile = File(document.pdfPath),

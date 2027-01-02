@@ -6,11 +6,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.bestscan.app.i18n.AppLanguage
 import com.bestscan.app.i18n.AppThemeMode
+import com.bestscan.app.i18n.LocalAppLanguage
 import com.bestscan.app.i18n.LocalAppStrings
 import com.bestscan.app.i18n.stringsFor
 
@@ -67,10 +69,11 @@ fun BestScanTheme(
     }
     val colorScheme = if (isDark) DarkColors else LightColors
     val layoutDirection = if (language.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-    val strings = stringsFor(language)
+    val strings = remember(language) { stringsFor(language) }
 
     CompositionLocalProvider(
         LocalLayoutDirection provides layoutDirection,
+        LocalAppLanguage provides language,
         LocalAppStrings provides strings
     ) {
         MaterialTheme(

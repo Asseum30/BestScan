@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -109,6 +110,8 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
+    private var hostViewModel: BestScanViewModel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -116,12 +119,18 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val vm: BestScanViewModel = viewModel()
+            hostViewModel = vm
             val state by vm.uiState.collectAsState()
 
             BestScanTheme(language = state.language, themeMode = state.themeMode) {
                 BestScanAppHost(activity = this, vm = vm)
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hostViewModel?.refreshLanguageFromSystem(newConfig)
     }
 }
 
@@ -156,6 +165,7 @@ internal fun BestScanAppHost(
                 Lifecycle.Event.ON_START -> {
                     isInForeground = true
                     vm.onAppForeground()
+                    vm.refreshLanguageFromSystem()
                 }
                 Lifecycle.Event.ON_STOP -> {
                     isInForeground = false
@@ -806,8 +816,9 @@ internal fun BestScanAppHost(
                         3 -> MeTab(
                             documents = state.documents,
                             currentLanguage = state.language,
+                            languagePreference = state.languagePreference,
                             currentTheme = state.themeMode,
-                            onSelectLanguage = vm::setLanguage,
+                            onSelectLanguagePreference = vm::setLanguagePreference,
                             onSelectTheme = vm::setThemeMode,
                             onPrintQuick = { handleToolAction(ToolAction.PRINT) }
                         )

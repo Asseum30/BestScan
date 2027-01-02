@@ -1,6 +1,7 @@
 package com.bestscan.app.i18n
 
 import androidx.compose.runtime.staticCompositionLocalOf
+import java.util.Locale
 
 enum class AppLanguage(
     val code: String,
@@ -15,8 +16,34 @@ enum class AppLanguage(
     TR("tr", "Türkçe", false);
 
     companion object {
+        /**
+         * Matches a BCP-47 or underscore language tag (e.g. `ar-DZ`, `ar_MA`, `fr-CA`, `en-GB`,
+         * `de-AT`, `es-MX`, `tr-TR`, `ar-Arab-SA`) to one of the 6 supported [AppLanguage]s,
+         * or returns `null` if the language is unsupported.
+         */
+        fun fromLanguageTagOrNull(tag: String?): AppLanguage? {
+            if (tag.isNullOrBlank()) return null
+            val normalized = tag.trim().replace('_', '-')
+            val primaryFromTag = Locale.forLanguageTag(normalized).language
+            val primary = if (primaryFromTag.isNotBlank() && !primaryFromTag.equals("und", ignoreCase = true)) {
+                primaryFromTag
+            } else {
+                normalized.substringBefore('-')
+            }
+            return entries.find { it.code.equals(primary, ignoreCase = true) }
+        }
+
+        fun fromLocaleOrNull(locale: Locale?): AppLanguage? {
+            if (locale == null) return null
+            val lang = locale.language
+            if (lang.isNotBlank()) {
+                entries.find { it.code.equals(lang, ignoreCase = true) }?.let { return it }
+            }
+            return fromLanguageTagOrNull(locale.toLanguageTag())
+        }
+
         fun fromCode(code: String?): AppLanguage =
-            entries.find { it.code.equals(code, ignoreCase = true) } ?: EN
+            fromLanguageTagOrNull(code) ?: EN
     }
 }
 
@@ -147,6 +174,8 @@ data class AppStrings(
     val freeBannerTitle: String,
     val freeBannerSubtitle: String,
     val languageSetting: String,
+    val languageAuto: String,
+    val languageAutoCurrentFormat: String,
     val themeSetting: String,
     val themeDark: String,
     val themeLight: String,
@@ -185,7 +214,8 @@ data class AppStrings(
     val errorGeneric: String
 )
 
-val LocalAppStrings = staticCompositionLocalOf { stringsFor(AppLanguage.AR) }
+val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.EN }
+val LocalAppStrings = staticCompositionLocalOf { stringsFor(AppLanguage.EN) }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
     AppLanguage.AR -> AppStrings(
@@ -297,6 +327,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan مفتوح بالكامل",
         freeBannerSubtitle = "أكثر من 20 أداة احترافية مجاناً • بدون اشتراك أو علامة مائية",
         languageSetting = "لغة التطبيق",
+        languageAuto = "تلقائي (لغة النظام)",
+        languageAutoCurrentFormat = "اللغة النشطة: %1\$s",
         themeSetting = "المظهر",
         themeDark = "ليلي",
         themeLight = "فاتح",
@@ -442,6 +474,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan Pro Unlocked",
         freeBannerSubtitle = "20+ Pro tools 100% free • No subscription, no watermarks",
         languageSetting = "App Language",
+        languageAuto = "Automatic (Follow system)",
+        languageAutoCurrentFormat = "Active language: %1\$s",
         themeSetting = "Appearance",
         themeDark = "Dark",
         themeLight = "Light",
@@ -587,6 +621,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan Pro Débloqué",
         freeBannerSubtitle = "20+ outils Pro 100% gratuits • Sans abonnement ni filigrane",
         languageSetting = "Langue de l'application",
+        languageAuto = "Automatique (Système)",
+        languageAutoCurrentFormat = "Langue active : %1\$s",
         themeSetting = "Apparence",
         themeDark = "Sombre",
         themeLight = "Clair",
@@ -732,6 +768,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan Pro Freigeschaltet",
         freeBannerSubtitle = "20+ Pro-Tools 100% kostenlos • Kein Abo, kein Wasserzeichen",
         languageSetting = "App-Sprache",
+        languageAuto = "Automatisch (Systemsprache)",
+        languageAutoCurrentFormat = "Aktive Sprache: %1\$s",
         themeSetting = "Design",
         themeDark = "Dunkel",
         themeLight = "Hell",
@@ -877,6 +915,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan Pro Activado",
         freeBannerSubtitle = "20+ herramientas Pro gratis • Sin suscripción ni marcas",
         languageSetting = "Idioma de la app",
+        languageAuto = "Automático (Sistema)",
+        languageAutoCurrentFormat = "Idioma activo: %1\$s",
         themeSetting = "Tema",
         themeDark = "Oscuro",
         themeLight = "Claro",
@@ -1022,6 +1062,8 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         freeBannerTitle = "BestScan Pro Açık",
         freeBannerSubtitle = "20+ Pro araç %100 ücretsiz • Abonelik ve filigran yok",
         languageSetting = "Uygulama Dili",
+        languageAuto = "Otomatik (Sistem dili)",
+        languageAutoCurrentFormat = "Etkin dil: %1\$s",
         themeSetting = "Tema",
         themeDark = "Karanlık",
         themeLight = "Aydınlık",
