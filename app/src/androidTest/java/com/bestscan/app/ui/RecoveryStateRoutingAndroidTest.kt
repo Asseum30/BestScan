@@ -6,9 +6,12 @@ import android.graphics.Color
 import android.graphics.pdf.PdfDocument
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -153,19 +156,27 @@ class RecoveryStateRoutingAndroidTest {
             vm.markUnlockedForSession(affectedDoc.id)
         )
 
-        // 2. Presentation: affected document displays recovery badge and recovery snackbar feedback
+        // 2. Presentation: scroll items into view on compact viewports (e.g., API 24 emulator)
+        //    and verify affected document displays recovery badge + snackbar feedback
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
         composeRule.onNodeWithText("Broken Lock Doc").assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(strings.recoveryRequiredBadge))
         composeRule.onNodeWithText(strings.recoveryRequiredBadge).assertIsDisplayed()
-        composeRule.onNodeWithText("Healthy Doc").assertIsDisplayed()
 
         // 3. Single-document UI routing: tapping affected document must NOT open viewer and must surface feedback
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
         composeRule.onNodeWithText("Broken Lock Doc").performClick()
         composeRule.waitForIdle()
         assertNull(
             "Clicking affected document must not open PdfViewerScreen",
             vm.uiState.value.activeDocumentId
         )
-        composeRule.onNodeWithText(strings.errorProtectionRecoveryRequired).assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            runCatching {
+                composeRule.onNodeWithText(strings.errorProtectionRecoveryRequired).assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
 
         // 4. Single & batch ViewModel operation routing: ALL actions touching affectedDoc are blocked
         val errors = mutableListOf<OperationErrorKind>()
@@ -181,7 +192,13 @@ class RecoveryStateRoutingAndroidTest {
         assertTrue("Affected PDF must remain untouched on disk", affectedPdf.isFile)
         assertTrue("Healthy PDF must not be deleted by blocked batch delete", healthyPdf.isFile)
 
-        // 5. Healthy document remains fully usable (users are NOT locked out of healthy documents)
+        // 5. Switch to Files tab, verify recovery presentation there too, and confirm Healthy Doc remains fully usable
+        composeRule.onNodeWithText(strings.navFiles).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
+        composeRule.onNodeWithText(strings.recoveryRequiredBadge).assertIsDisplayed()
+        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Healthy Doc"))
+        composeRule.onNodeWithText("Healthy Doc").assertIsDisplayed()
         composeRule.onNodeWithText("Healthy Doc").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             vm.uiState.value.activeDocumentId == healthyDoc.id
