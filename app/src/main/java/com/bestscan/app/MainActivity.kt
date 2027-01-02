@@ -182,7 +182,10 @@ internal fun BestScanAppHost(
             OperationErrorKind.PROTECTION_RECOVERY_REQUIRED -> s.errorProtectionRecoveryRequired
             OperationErrorKind.GENERIC -> s.errorGeneric
         }
-        scope.launch { snackbarHostState.showSnackbar(msg) }
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(msg)
+        }
     }
 
     fun showBatchSaveFeedback(succeeded: Int, failed: Int, allSucceededMessage: String) {

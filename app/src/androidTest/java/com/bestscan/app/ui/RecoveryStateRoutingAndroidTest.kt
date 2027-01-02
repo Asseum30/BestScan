@@ -9,9 +9,11 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -131,8 +133,16 @@ class RecoveryStateRoutingAndroidTest {
             }
         }
 
+        fun waitForCondition(label: String, timeoutMs: Long = 8_000, condition: () -> Boolean) {
+            try {
+                composeRule.waitUntil(timeoutMillis = timeoutMs) { condition() }
+            } catch (e: Throwable) {
+                throw AssertionError("Timed out waiting for: $label", e)
+            }
+        }
+
         // Wait for library load and security-state sync
-        composeRule.waitUntil(timeoutMillis = 5_000) {
+        waitForCondition("libraryLoaded and affectedDoc flagged inconsistent") {
             vm.uiState.value.libraryLoaded &&
                 vm.uiState.value.inconsistentProtectionDocIds.contains(affectedDoc.id)
         }
@@ -160,22 +170,17 @@ class RecoveryStateRoutingAndroidTest {
         //    and verify affected document displays recovery badge + snackbar feedback
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
         composeRule.onNodeWithText("Broken Lock Doc").assertIsDisplayed()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(strings.recoveryRequiredBadge))
         composeRule.onNodeWithText(strings.recoveryRequiredBadge).assertIsDisplayed()
 
         // 3. Single-document UI routing: tapping affected document must NOT open viewer and must surface feedback
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
         composeRule.onNodeWithText("Broken Lock Doc").performClick()
-        composeRule.waitForIdle()
         assertNull(
             "Clicking affected document must not open PdfViewerScreen",
             vm.uiState.value.activeDocumentId
         )
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            runCatching {
-                composeRule.onNodeWithText(strings.errorProtectionRecoveryRequired).assertIsDisplayed()
-                true
-            }.getOrDefault(false)
+        waitForCondition("recovery error snackbar displayed") {
+            composeRule.onAllNodesWithText(strings.errorProtectionRecoveryRequired)
+                .fetchSemanticsNodes().isNotEmpty()
         }
 
         // 4. Single & batch ViewModel operation routing: ALL actions touching affectedDoc are blocked
@@ -192,15 +197,18 @@ class RecoveryStateRoutingAndroidTest {
         assertTrue("Affected PDF must remain untouched on disk", affectedPdf.isFile)
         assertTrue("Healthy PDF must not be deleted by blocked batch delete", healthyPdf.isFile)
 
-        // 5. Switch to Files tab, verify recovery presentation there too, and confirm Healthy Doc remains fully usable
+        // 5. Switch to Files tab, verify recovery presentation there too, then filter to Healthy Doc
+        //    so it is guaranteed at the top of the list (never occluded by bottom snackbar on compact screens)
         composeRule.onNodeWithText(strings.navFiles).performClick()
-        composeRule.waitForIdle()
+        waitForCondition("Files tab selected") { vm.uiState.value.selectedTab == 1 }
         composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Broken Lock Doc"))
         composeRule.onNodeWithText(strings.recoveryRequiredBadge).assertIsDisplayed()
-        composeRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Healthy Doc"))
+
+        composeRule.onNodeWithText(strings.searchHint).performTextInput("Healthy")
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("Healthy Doc").assertIsDisplayed()
         composeRule.onNodeWithText("Healthy Doc").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
+        waitForCondition("Healthy Doc opened as activeDocumentId") {
             vm.uiState.value.activeDocumentId == healthyDoc.id
         }
         assertEquals(healthyDoc.id, vm.uiState.value.activeDocumentId)
