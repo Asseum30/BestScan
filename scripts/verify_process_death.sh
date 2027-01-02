@@ -16,6 +16,10 @@ if [ "$IS_EMU" != "1" ]; then
   exit 1
 fi
 
+echo "==> [Process-Death Driver] Installing debug and instrumentation APKs on disposable emulator..."
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
 echo "==> [Process-Death Driver] Clearing disposable emulator app state..."
 adb shell pm clear "$PKG"
 
@@ -64,4 +68,6 @@ echo "$OUT2" | grep -q "OK (1 test)"
 
 echo "==> [Process-Death Driver] Cleaning disposable emulator state..."
 adb shell pm clear "$PKG"
+adb uninstall "$TEST_PKG" >/dev/null 2>&1 || true
+adb uninstall "$PKG" >/dev/null 2>&1 || true
 echo "==> [Process-Death Driver] PASSED: Genuine external OS process kill + cold-start Studio draft recovery verified!"
