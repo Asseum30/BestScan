@@ -10,6 +10,7 @@ import com.bestscan.app.data.DocumentRepository
 import com.bestscan.app.data.PinUpdateErrorKind
 import com.bestscan.app.data.PinUpdateResult
 import com.bestscan.app.data.PreferencesManager
+import com.bestscan.app.data.RepositoryMutationResult
 import com.bestscan.app.domain.DocumentUseCases
 import com.bestscan.app.domain.OperationErrorKind
 import com.bestscan.app.domain.OperationResult
@@ -62,12 +63,16 @@ data class BestScanUiState(
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val metadataCorrupted: Boolean = false,
     val failedEncryptionMigrationCount: Int = 0,
+    val pendingPinRecoveryCount: Int = 0,
     // Strictly in-memory OCR display state (never persisted to SavedStateHandle or rememberSaveable)
     val quickOcrResult: String? = null,
     val quickOcrSourceDocId: String? = null
 ) {
     val activeDocument: ScannedDocument?
         get() = activeDocumentId?.let { id -> documents.find { it.id == id } }
+
+    val pendingSecurityRecoveryCount: Int
+        get() = failedEncryptionMigrationCount + pendingPinRecoveryCount
 }
 
 /**
@@ -169,7 +174,8 @@ class BestScanViewModel(
                     folders = folders,
                     libraryLoaded = true,
                     metadataCorrupted = repository.hasCorruptedMetadata,
-                    failedEncryptionMigrationCount = repository.failedMigrationDocIds.size
+                    failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
+                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
                 )
             }
         }
@@ -181,10 +187,11 @@ class BestScanViewModel(
         _uiState.update {
             it.copy(
                 documents = docs,
-                failedEncryptionMigrationCount = report.failedDocIds.size
+                failedEncryptionMigrationCount = report.failedDocIds.size,
+                pendingPinRecoveryCount = repository.pendingPinRecoveryCount
             )
         }
-        onComplete(!report.hasFailures)
+        onComplete(!report.hasFailures && repository.pendingPinRecoveryCount == 0)
     }
 
     fun selectTab(tab: Int) {
@@ -285,7 +292,8 @@ class BestScanViewModel(
                     it.copy(
                         isBusy = remaining > 0,
                         metadataCorrupted = repository.hasCorruptedMetadata,
-                        failedEncryptionMigrationCount = repository.failedMigrationDocIds.size
+                        failedEncryptionMigrationCount = repository.failedMigrationDocIds.size,
+                        pendingPinRecoveryCount = repository.pendingPinRecoveryCount
                     )
                 }
             }
@@ -412,17 +420,49 @@ class BestScanViewModel(
         }
     }
 
-    fun renameDocument(id: String, newName: String) {
-        viewModelScope.launch {
-            val docs = repository.renameDocument(id, newName)
-            _uiState.update { it.copy(documents = docs) }
+    private fun handleMutationResult(
+        result: RepositoryMutationResult,
+        onError: (OperationErrorKind) -> Unit
+    ): Boolean = when (result) {
+        is RepositoryMutationResult.Success -> {
+            _uiState.update {
+                it.copy(
+                    documents = result.documents,
+                    metadataCorrupted = repository.hasCorruptedMetadata,
+                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
+                )
+            }
+            true
+        }
+        is RepositoryMutationResult.Failure -> {
+            _uiState.update {
+                it.copy(
+                    documents = result.documents,
+                    metadataCorrupted = it.metadataCorrupted || result.isMetadataCorrupted,
+                    pendingPinRecoveryCount = repository.pendingPinRecoveryCount
+                )
+            }
+            val kind = when {
+                result.isMetadataCorrupted -> OperationErrorKind.METADATA_CORRUPTED
+                result.isLowStorage -> OperationErrorKind.LOW_STORAGE
+                else -> OperationErrorKind.GENERIC
+            }
+            onError(kind)
+            false
         }
     }
 
-    fun updateTags(id: String, tags: List<String>) {
+    fun renameDocument(id: String, newName: String, onError: (OperationErrorKind) -> Unit = {}) {
         viewModelScope.launch {
-            val docs = repository.updateDocumentTags(id, tags)
-            _uiState.update { it.copy(documents = docs) }
+            val result = repository.renameDocumentResult(id, newName)
+            handleMutationResult(result, onError)
+        }
+    }
+
+    fun updateTags(id: String, tags: List<String>, onError: (OperationErrorKind) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = repository.updateDocumentTagsResult(id, tags)
+            handleMutationResult(result, onError)
         }
     }
 
@@ -447,7 +487,8 @@ class BestScanViewModel(
                     _uiState.update { state ->
                         state.copy(
                             documents = result.documents,
-                            sessionUnlockedDocIds = sessionAuth.unlockedDocIds
+                            sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
+                            pendingPinRecoveryCount = repository.pendingPinRecoveryCount
                         )
                     }
                     onDone(result.pinRemoved)
@@ -456,7 +497,8 @@ class BestScanViewModel(
                     _uiState.update {
                         it.copy(
                             documents = result.documents,
-                            metadataCorrupted = it.metadataCorrupted || result.storageCorrupted
+                            metadataCorrupted = it.metadataCorrupted || result.storageCorrupted,
+                            pendingPinRecoveryCount = repository.pendingPinRecoveryCount
                         )
                     }
                     val kind = when (result.errorKind) {
@@ -470,28 +512,29 @@ class BestScanViewModel(
         }
     }
 
-    fun moveDocumentsToFolder(ids: Set<String>, folderId: String?) {
+    fun moveDocumentsToFolder(ids: Set<String>, folderId: String?, onError: (OperationErrorKind) -> Unit = {}) {
         viewModelScope.launch {
-            val docs = repository.moveDocumentsToFolder(ids, folderId)
-            _uiState.update { it.copy(documents = docs) }
+            val result = repository.moveDocumentsToFolderResult(ids, folderId)
+            handleMutationResult(result, onError)
         }
     }
 
-    fun deleteDocuments(ids: Set<String>) {
+    fun deleteDocuments(ids: Set<String>, onError: (OperationErrorKind) -> Unit = {}) {
         viewModelScope.launch {
-            val docs = repository.deleteDocuments(ids)
-            sessionAuth.revokeAll(ids)
-            _uiState.update { state ->
-                val activeRemoved = state.activeDocumentId != null && ids.contains(state.activeDocumentId)
-                if (activeRemoved) savedStateHandle[KEY_ACTIVE_DOC_ID] = null
-                val ocrRemoved = state.quickOcrSourceDocId != null && ids.contains(state.quickOcrSourceDocId)
-                state.copy(
-                    documents = docs,
-                    activeDocumentId = if (activeRemoved) null else state.activeDocumentId,
-                    sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
-                    quickOcrResult = if (ocrRemoved) null else state.quickOcrResult,
-                    quickOcrSourceDocId = if (ocrRemoved) null else state.quickOcrSourceDocId
-                )
+            val result = repository.deleteDocumentsResult(ids)
+            if (handleMutationResult(result, onError)) {
+                sessionAuth.revokeAll(ids)
+                _uiState.update { state ->
+                    val activeRemoved = state.activeDocumentId != null && ids.contains(state.activeDocumentId)
+                    if (activeRemoved) savedStateHandle[KEY_ACTIVE_DOC_ID] = null
+                    val ocrRemoved = state.quickOcrSourceDocId != null && ids.contains(state.quickOcrSourceDocId)
+                    state.copy(
+                        activeDocumentId = if (activeRemoved) null else state.activeDocumentId,
+                        sessionUnlockedDocIds = sessionAuth.unlockedDocIds,
+                        quickOcrResult = if (ocrRemoved) null else state.quickOcrResult,
+                        quickOcrSourceDocId = if (ocrRemoved) null else state.quickOcrSourceDocId
+                    )
+                }
             }
         }
     }

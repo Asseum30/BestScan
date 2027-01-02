@@ -17,12 +17,23 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+sealed class RepositoryMutationResult {
+    data class Success(val documents: List<ScannedDocument>) : RepositoryMutationResult()
+    data class Failure(
+        val documents: List<ScannedDocument>,
+        val isLowStorage: Boolean = false,
+        val isMetadataCorrupted: Boolean = false
+    ) : RepositoryMutationResult()
+}
+
 /**
  * Local persistent storage for BestScan documents & folders.
  * - Uses MetadataStore (Mutex + atomic writes + backup + read-failure guard).
  * - Encrypts locked documents and their thumbnails via Android Keystore AES-256-GCM (DocumentCrypto),
- *   including automatic migration of previously locked plaintext documents.
- * - Generates collision-free UUID-suffixed filenames.
+ *   including crash-safe PIN transaction reconciliation and safe legacy migration.
+ * - Synchronizes `metadata.json.bak` to live generations before garbage-collecting replaced or
+ *   deleted PDFs/thumbnails so recovery never points to deleted files and never resurrects deleted docs.
+ * - Always releases per-document Mutex locks before reloading after failed mutations.
  */
 class DocumentRepository(private val context: Context) {
 
@@ -39,6 +50,10 @@ class DocumentRepository(private val context: Context) {
 
     @Volatile
     var failedMigrationDocIds: Set<String> = emptySet()
+        private set
+
+    @Volatile
+    var pendingPinRecoveryCount: Int = 0
         private set
 
     private fun uniqueFileStamp(): String {
@@ -64,13 +79,44 @@ class DocumentRepository(private val context: Context) {
         }
     }
 
+    private suspend fun deleteIfUnreferenced(path: String?) {
+        if (path.isNullOrBlank()) return
+        if (!store.isFileReferencedByIndexOrBackup(path) && !pinCrypto.journalReferencedPaths().contains(path)) {
+            runCatching { File(path).delete() }
+        }
+    }
+
+    private suspend fun garbageCollectUnreferencedGenerations() {
+        if (hasCorruptedMetadata || pendingPinRecoveryCount > 0) return
+        val referenced = store.referencedFilePaths() ?: return
+        val journalRefs = pinCrypto.journalReferencedPaths()
+        val protectedPaths = referenced + journalRefs
+        docsDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            val isManagedArtifact =
+                (name.startsWith("BestScan_Updated_") && name.endsWith(".pdf")) ||
+                    (name.startsWith("BestScan_Pages_") && name.endsWith(".pdf")) ||
+                    (name.startsWith("thumb_") && name.endsWith(".jpg"))
+            if (isManagedArtifact && !protectedPaths.contains(file.absolutePath)) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     suspend fun loadDocuments(): List<ScannedDocument> = withContext(Dispatchers.IO) {
-        pinCrypto.reconcileInterruptedTransactions()
+        val reconciliation = pinCrypto.reconcileInterruptedTransactions()
+        pendingPinRecoveryCount = reconciliation.pendingCount
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
                 failedMigrationDocIds = report.failedDocIds.toSet()
-                res.data
+                pendingPinRecoveryCount = pinCrypto.pendingRecoveryCount()
+                // Re-read authoritative metadata after migration so concurrent unlocks/deletions
+                // are reflected and obsolete pre-migration snapshots are never returned.
+                val latest = (store.readDocuments() as? StorageReadResult.Success)?.data ?: res.data
+                garbageCollectUnreferencedGenerations()
+                latest
             }
             is StorageReadResult.Corrupted,
             is StorageReadResult.WriteFailed -> emptyList()
@@ -78,11 +124,13 @@ class DocumentRepository(private val context: Context) {
     }
 
     suspend fun retryLegacyEncryptionMigration(): LegacyMigrationReport = withContext(Dispatchers.IO) {
-        pinCrypto.reconcileInterruptedTransactions()
+        val reconciliation = pinCrypto.reconcileInterruptedTransactions()
+        pendingPinRecoveryCount = reconciliation.pendingCount
         when (val res = store.readDocuments()) {
             is StorageReadResult.Success -> {
                 val report = pinCrypto.migrateLegacyLockedDocuments(res.data)
                 failedMigrationDocIds = report.failedDocIds.toSet()
+                pendingPinRecoveryCount = pinCrypto.pendingRecoveryCount()
                 report
             }
             is StorageReadResult.Corrupted,
@@ -113,8 +161,8 @@ class DocumentRepository(private val context: Context) {
             val docsRes = store.mutateDocuments { list ->
                 list.map { doc -> if (doc.folderId == folderId) doc.copy(folderId = null) else doc }
             }
-            val folders = (foldersRes as? StorageReadResult.Success)?.data ?: emptyList()
-            val docs = (docsRes as? StorageReadResult.Success)?.data ?: emptyList()
+            val folders = (foldersRes as? StorageReadResult.Success)?.data ?: loadFolders()
+            val docs = (docsRes as? StorageReadResult.Success)?.data ?: loadDocuments()
             folders to docs
         }
 
@@ -157,8 +205,8 @@ class DocumentRepository(private val context: Context) {
         return if (res is StorageReadResult.Success) {
             newDoc
         } else {
-            pdfFile.delete()
-            if (hasThumb) thumbFile.delete()
+            deleteIfUnreferenced(pdfFile.absolutePath)
+            if (hasThumb) deleteIfUnreferenced(thumbFile.absolutePath)
             null
         }
     }
@@ -291,16 +339,19 @@ class DocumentRepository(private val context: Context) {
                 pageCount = outcome.totalPages,
                 fileSizeBytes = newPdf.length()
             )
-            val res = store.mutateDocuments { list -> list.map { if (it.id == latestDoc.id) updatedDoc else it } }
+            // Synchronize backup to the new live generation BEFORE garbage-collecting the replaced PDF/thumbnail
+            val res = store.mutateDocuments(syncBackup = true) { list ->
+                list.map { if (it.id == latestDoc.id) updatedDoc else it }
+            }
             if (res is StorageReadResult.Success) {
-                File(latestDoc.pdfPath).delete()
+                deleteIfUnreferenced(latestDoc.pdfPath)
                 if (hasThumb && latestDoc.thumbnailPath != null && latestDoc.thumbnailPath != newThumbFile.absolutePath) {
-                    File(latestDoc.thumbnailPath).delete()
+                    deleteIfUnreferenced(latestDoc.thumbnailPath)
                 }
                 DocumentBatchResult(updatedDoc, outcome.succeededCount, outcome.failedCount)
             } else {
-                newPdf.delete()
-                if (hasThumb) newThumbFile.delete()
+                deleteIfUnreferenced(newPdf.absolutePath)
+                if (hasThumb) deleteIfUnreferenced(newThumbFile.absolutePath)
                 null
             }
         }
@@ -405,16 +456,19 @@ class DocumentRepository(private val context: Context) {
                     pageCount = count,
                     fileSizeBytes = newPdf.length()
                 )
-                val res = store.mutateDocuments { list -> list.map { if (it.id == latestSource.id) updated else it } }
+                // Synchronize backup to the new live generation BEFORE garbage-collecting the replaced PDF/thumbnail
+                val res = store.mutateDocuments(syncBackup = true) { list ->
+                    list.map { if (it.id == latestSource.id) updated else it }
+                }
                 if (res is StorageReadResult.Success) {
-                    File(latestSource.pdfPath).delete()
+                    deleteIfUnreferenced(latestSource.pdfPath)
                     if (hasThumb && latestSource.thumbnailPath != null && latestSource.thumbnailPath != newThumbFile.absolutePath) {
-                        File(latestSource.thumbnailPath).delete()
+                        deleteIfUnreferenced(latestSource.thumbnailPath)
                     }
                     updated
                 } else {
-                    newPdf.delete()
-                    if (hasThumb) newThumbFile.delete()
+                    deleteIfUnreferenced(newPdf.absolutePath)
+                    if (hasThumb) deleteIfUnreferenced(newThumbFile.absolutePath)
                     null
                 }
             }
@@ -457,59 +511,103 @@ class DocumentRepository(private val context: Context) {
         }
     }
 
-    suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
+    private suspend fun toMutationResultAfterLockRelease(
+        res: StorageReadResult<List<ScannedDocument>>
+    ): RepositoryMutationResult = when (res) {
+        is StorageReadResult.Success -> RepositoryMutationResult.Success(res.data)
+        is StorageReadResult.WriteFailed -> RepositoryMutationResult.Failure(
+            documents = loadDocuments(),
+            isLowStorage = res.isLowStorage,
+            isMetadataCorrupted = store.isMetadataCorrupted
+        )
+        is StorageReadResult.Corrupted -> RepositoryMutationResult.Failure(
+            documents = loadDocuments(),
+            isLowStorage = false,
+            isMetadataCorrupted = true
+        )
+    }
+
+    suspend fun renameDocumentResult(id: String, newName: String): RepositoryMutationResult =
         withContext(Dispatchers.IO) {
-            pinCrypto.withDocumentLock(id) {
-                val res = store.mutateDocuments { list ->
+            val res = pinCrypto.withDocumentLock(id) {
+                store.mutateDocuments { list ->
                     list.map { if (it.id == id) it.copy(name = newName.trim()) else it }
                 }
-                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
             }
+            // Lock is released BEFORE any reload on failure to prevent Mutex deadlock
+            toMutationResultAfterLockRelease(res)
+        }
+
+    suspend fun renameDocument(id: String, newName: String): List<ScannedDocument> =
+        when (val res = renameDocumentResult(id, newName)) {
+            is RepositoryMutationResult.Success -> res.documents
+            is RepositoryMutationResult.Failure -> res.documents
+        }
+
+    suspend fun moveDocumentsToFolderResult(ids: Set<String>, folderId: String?): RepositoryMutationResult =
+        withContext(Dispatchers.IO) {
+            val res = pinCrypto.withDocumentLocks(ids) {
+                store.mutateDocuments { list ->
+                    list.map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
+                }
+            }
+            toMutationResultAfterLockRelease(res)
         }
 
     suspend fun moveDocumentsToFolder(ids: Set<String>, folderId: String?): List<ScannedDocument> =
+        when (val res = moveDocumentsToFolderResult(ids, folderId)) {
+            is RepositoryMutationResult.Success -> res.documents
+            is RepositoryMutationResult.Failure -> res.documents
+        }
+
+    suspend fun updateDocumentTagsResult(id: String, tags: List<String>): RepositoryMutationResult =
         withContext(Dispatchers.IO) {
-            pinCrypto.withDocumentLocks(ids) {
-                val res = store.mutateDocuments { list ->
-                    list.map { if (ids.contains(it.id)) it.copy(folderId = folderId) else it }
+            val res = pinCrypto.withDocumentLock(id) {
+                store.mutateDocuments { list ->
+                    list.map { if (it.id == id) it.copy(tags = tags) else it }
                 }
-                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
             }
+            toMutationResultAfterLockRelease(res)
         }
 
     suspend fun updateDocumentTags(id: String, tags: List<String>): List<ScannedDocument> =
-        withContext(Dispatchers.IO) {
-            pinCrypto.withDocumentLock(id) {
-                val res = store.mutateDocuments { list ->
-                    list.map { if (it.id == id) it.copy(tags = tags) else it }
-                }
-                (res as? StorageReadResult.Success)?.data ?: loadDocuments()
-            }
+        when (val res = updateDocumentTagsResult(id, tags)) {
+            is RepositoryMutationResult.Success -> res.documents
+            is RepositoryMutationResult.Failure -> res.documents
         }
 
     suspend fun updateDocumentPin(id: String, rawPin: String?): PinUpdateResult =
         withContext(Dispatchers.IO) {
-            pinCrypto.updateDocumentPin(id, rawPin)
+            val result = pinCrypto.updateDocumentPin(id, rawPin)
+            pendingPinRecoveryCount = pinCrypto.pendingRecoveryCount()
+            result
         }
 
-    suspend fun deleteDocuments(ids: Set<String>): List<ScannedDocument> =
+    suspend fun deleteDocumentsResult(ids: Set<String>): RepositoryMutationResult =
         withContext(Dispatchers.IO) {
-            pinCrypto.withDocumentLocks(ids) {
+            val res = pinCrypto.withDocumentLocks(ids) {
                 var toDelete: List<ScannedDocument> = emptyList()
-                val res = store.mutateDocuments { list ->
+                // Synchronize backup on intentional deletion so later recovery never resurrects deleted docs
+                val mutation = store.mutateDocuments(syncBackup = true) { list ->
                     toDelete = list.filter { ids.contains(it.id) }
                     list.filterNot { ids.contains(it.id) }
                 }
-                if (res is StorageReadResult.Success) {
+                if (mutation is StorageReadResult.Success) {
                     toDelete.forEach { target ->
-                        File(target.pdfPath).delete()
-                        target.thumbnailPath?.let { File(it).delete() }
+                        deleteIfUnreferenced(target.pdfPath)
+                        deleteIfUnreferenced(target.thumbnailPath)
                     }
                     failedMigrationDocIds = failedMigrationDocIds - ids
-                    res.data
-                } else {
-                    loadDocuments()
                 }
+                mutation
             }
+            // Lock is released BEFORE any reload on failure to prevent Mutex deadlock
+            toMutationResultAfterLockRelease(res)
+        }
+
+    suspend fun deleteDocuments(ids: Set<String>): List<ScannedDocument> =
+        when (val res = deleteDocumentsResult(ids)) {
+            is RepositoryMutationResult.Success -> res.documents
+            is RepositoryMutationResult.Failure -> res.documents
         }
 }

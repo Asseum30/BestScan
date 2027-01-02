@@ -198,21 +198,21 @@ private fun BestScanAppHost(
         }
     }
 
-    // Surface legacy encryption migration failure with a localized Retry action
-    LaunchedEffect(state.failedEncryptionMigrationCount) {
-        if (state.failedEncryptionMigrationCount > 0) {
+    // Surface legacy encryption migration failures or pending PIN transaction recovery with a Retry action
+    LaunchedEffect(state.pendingSecurityRecoveryCount) {
+        if (state.pendingSecurityRecoveryCount > 0) {
             val res = snackbarHostState.showSnackbar(
                 message = String.format(
                     Locale.getDefault(),
                     s.errorMigrationFailed,
-                    state.failedEncryptionMigrationCount
+                    state.pendingSecurityRecoveryCount
                 ),
                 actionLabel = s.retry,
                 duration = SnackbarDuration.Long
             )
             if (res == SnackbarResult.ActionPerformed) {
-                vm.retryEncryptionMigration { allMigrated ->
-                    if (allMigrated) {
+                vm.retryEncryptionMigration { allRecovered ->
+                    if (allRecovered) {
                         scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
                     }
                 }
@@ -575,8 +575,8 @@ private fun BestScanAppHost(
                 runCatching { imagePickerLauncher.launch("image/*") }
                     .onFailure { showError(OperationErrorKind.NO_APP_TO_HANDLE) }
             },
-            onRenameDocument = { doc, newName -> vm.renameDocument(doc.id, newName) },
-            onUpdateTags = { doc, tags -> vm.updateTags(doc.id, tags) },
+            onRenameDocument = { doc, newName -> vm.renameDocument(doc.id, newName, ::showError) },
+            onUpdateTags = { doc, tags -> vm.updateTags(doc.id, tags, ::showError) },
             onSignDocument = { doc, sigBmp, pageIdx ->
                 vm.signDocument(
                     doc = doc,
@@ -620,7 +620,7 @@ private fun BestScanAppHost(
             onSaveLongImageToGallery = { requestStorageExport(PendingStorageAction.LONG_IMAGE_GALLERY, it) },
             onShareLongImage = ::shareLongImage,
             onSaveToDownloads = { requestStorageExport(PendingStorageAction.DOWNLOADS_PDF, it) },
-            onDeleteDocument = { vm.deleteDocuments(setOf(it.id)) }
+            onDeleteDocument = { vm.deleteDocuments(setOf(it.id), ::showError) }
         )
     } else {
         Scaffold(
@@ -705,15 +705,15 @@ private fun BestScanAppHost(
                             },
                             onShareDocument = { doc -> requireUnlocked(doc) { shareSheetDocId = it.id } },
                             onRenameDocument = { doc, newName ->
-                                requireUnlocked(doc) { vm.renameDocument(it.id, newName) }
+                                requireUnlocked(doc) { vm.renameDocument(it.id, newName, ::showError) }
                             },
                             onDeleteDocuments = { ids ->
                                 val targets = state.documents.filter { ids.contains(it.id) }
-                                requireAllUnlocked(targets) { vm.deleteDocuments(ids) }
+                                requireAllUnlocked(targets) { vm.deleteDocuments(ids, ::showError) }
                             },
                             onMoveToFolder = { ids, folderId ->
                                 val targets = state.documents.filter { ids.contains(it.id) }
-                                requireAllUnlocked(targets) { vm.moveDocumentsToFolder(ids, folderId) }
+                                requireAllUnlocked(targets) { vm.moveDocumentsToFolder(ids, folderId, ::showError) }
                             },
                             onMergeDocuments = { docsToMerge, name ->
                                 requireAllUnlocked(docsToMerge) {

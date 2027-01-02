@@ -243,7 +243,10 @@ class PinCryptoCoordinatorTest {
         )
 
         val coordinator = PinCryptoCoordinator(store, crypto, tempFolder.root)
-        assertTrue(coordinator.reconcileInterruptedTransactions())
+        val report = coordinator.reconcileInterruptedTransactions()
+        assertFalse(report.hasPendingRecovery)
+        assertEquals(1, report.recoveredCount)
+        assertEquals(0, report.failedCount)
         assertFalse("Uncommitted crash encryption must be rolled back", crypto.isEncrypted(pdf))
         assertFalse("Uncommitted thumbnail encryption must be rolled back", crypto.isEncrypted(thumb))
         assertFalse("Resolved journal must be removed", journal.exists())

@@ -56,6 +56,7 @@ class MetadataStore(private val baseDir: File) {
     }
 
     suspend fun mutateDocuments(
+        syncBackup: Boolean = false,
         transform: (List<ScannedDocument>) -> List<ScannedDocument>
     ): StorageReadResult<List<ScannedDocument>> = mutex.withLock {
         if (isMetadataCorrupted) {
@@ -71,11 +72,18 @@ class MetadataStore(private val baseDir: File) {
                 val updated = transform(loaded.data).sortedByDescending { it.createdAt }
                 val serialized = serializeDocuments(updated)
                 try {
-                    val primaryValidForBackup = !loaded.recoveredFromBackup && isValidJsonArray(metadataFile)
-                    if (primaryValidForBackup) {
-                        writeAtomicallyWithBackup(metadataFile, metadataBackup, serialized)
-                    } else {
+                    if (syncBackup) {
+                        // Commit primary atomically first, then synchronize .bak to the same verified live generation
+                        // so backup never points to a soon-to-be-GC'd PDF and never resurrects deleted documents.
                         writeAtomicallyOnly(metadataFile, serialized) { parseDocuments(it) }
+                        writeAtomicallyOnly(metadataBackup, serialized) { parseDocuments(it) }
+                    } else {
+                        val primaryValidForBackup = !loaded.recoveredFromBackup && isValidJsonArray(metadataFile)
+                        if (primaryValidForBackup) {
+                            writeAtomicallyWithBackup(metadataFile, metadataBackup, serialized)
+                        } else {
+                            writeAtomicallyOnly(metadataFile, serialized) { parseDocuments(it) }
+                        }
                     }
                     StorageReadResult.Success(updated, loaded.recoveredFromBackup)
                 } catch (e: IOException) {
@@ -87,6 +95,44 @@ class MetadataStore(private val baseDir: File) {
                 }
             }
         }
+    }
+
+    /**
+     * Returns true if [filePath] is referenced by either `metadata.json` or `metadata.json.bak`,
+     * or conservatively returns true if either existing file cannot be parsed cleanly.
+     * Callers MUST verify this returns false before deleting replaced PDF/thumbnail generations.
+     */
+    suspend fun isFileReferencedByIndexOrBackup(filePath: String): Boolean = mutex.withLock {
+        val refs = collectReferencedPathsLocked() ?: return@withLock true
+        refs.contains(filePath)
+    }
+
+    /**
+     * Returns the set of all PDF and thumbnail paths referenced by `metadata.json` and `metadata.json.bak`,
+     * or null if either existing index file is corrupted/unreadable.
+     */
+    suspend fun referencedFilePaths(): Set<String>? = mutex.withLock {
+        collectReferencedPathsLocked()
+    }
+
+    private fun collectReferencedPathsLocked(): Set<String>? {
+        val refs = HashSet<String>()
+        for (file in listOf(metadataFile, metadataBackup)) {
+            if (!file.exists()) continue
+            try {
+                val array = JSONArray(file.readText(Charsets.UTF_8))
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    val pdfPath = obj.optString("pdfPath", "")
+                    if (pdfPath.isNotEmpty()) refs.add(pdfPath)
+                    val thumbPath = obj.optString("thumbnailPath", "")
+                    if (thumbPath.isNotEmpty()) refs.add(thumbPath)
+                }
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        return refs
     }
 
     suspend fun readFolders(): StorageReadResult<List<DocumentFolder>> = mutex.withLock {
