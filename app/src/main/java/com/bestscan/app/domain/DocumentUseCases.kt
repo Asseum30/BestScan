@@ -297,10 +297,17 @@ class DocumentUseCases(
         pages: List<com.bestscan.app.util.StudioPageState>,
         title: String,
         scanMode: String,
-        applyTimestamp: Boolean
+        applyTimestamp: Boolean,
+        studioSessionId: String? = null
     ): OperationResult<ScannedDocument> = runSafely {
         withContext(Dispatchers.IO) {
             if (pages.isEmpty()) throw IOException("Cannot save empty studio document")
+            // Fast-path idempotency check before rendering if this session already committed
+            if (!studioSessionId.isNullOrBlank()) {
+                repository.findDocumentByStudioSessionId(studioSessionId)?.let { existing ->
+                    return@withContext existing
+                }
+            }
             val outDir = File(
                 com.bestscan.app.util.ImageEditorUtils.studioCacheRoot(context),
                 "render_${java.util.UUID.randomUUID().toString().take(8)}"
@@ -310,8 +317,13 @@ class DocumentUseCases(
                 if (jpegs.size != pages.size) {
                     throw IOException("Incomplete studio render: expected ${pages.size}, got ${jpegs.size}")
                 }
-                repository.saveDocumentFromImageFiles(title, jpegs, scanMode, applyTimestamp)
-                    ?: throw IOException("Failed to save studio document")
+                repository.saveDocumentFromImageFiles(
+                    title = title,
+                    imageFiles = jpegs,
+                    scanMode = scanMode,
+                    applyTimestamp = applyTimestamp,
+                    studioSessionId = studioSessionId
+                ) ?: throw IOException("Failed to save studio document")
             } finally {
                 runCatching { outDir.deleteRecursively() }
             }
@@ -323,7 +335,8 @@ class DocumentUseCases(
         pages: List<com.bestscan.app.util.StudioPageState>,
         newName: String,
         expectedSourcePdfPath: String? = null,
-        expectedSourcePageCount: Int? = null
+        expectedSourcePageCount: Int? = null,
+        studioSessionId: String? = null
     ): OperationResult<ScannedDocument> = runSafely {
         withContext(Dispatchers.IO) {
             if (pages.isEmpty()) throw IOException("Cannot save empty studio document")
@@ -332,7 +345,8 @@ class DocumentUseCases(
                 pages = pages,
                 newName = newName,
                 expectedSourcePdfPath = expectedSourcePdfPath,
-                expectedSourcePageCount = expectedSourcePageCount
+                expectedSourcePageCount = expectedSourcePageCount,
+                studioSessionId = studioSessionId
             ) ?: throw IOException("Failed to save edited studio document")
         }
     }

@@ -1025,6 +1025,9 @@ class BestScanViewModel internal constructor(
         }
     }
 
+    @Volatile
+    internal var onBeforeStudioDraftCleanupForTest: (suspend () -> Unit)? = null
+
     fun completeStudioSession(
         shareAfterSave: Boolean,
         onSaved: (ScannedDocument, Boolean) -> Unit,
@@ -1066,7 +1069,8 @@ class BestScanViewModel internal constructor(
                             pages = session.pages,
                             newName = session.currentTitle,
                             expectedSourcePdfPath = session.sourcePdfPath,
-                            expectedSourcePageCount = session.sourcePageCount
+                            expectedSourcePageCount = session.sourcePageCount,
+                            studioSessionId = session.sessionId
                         )
                     }
                 } else {
@@ -1074,7 +1078,8 @@ class BestScanViewModel internal constructor(
                         pages = session.pages,
                         title = session.currentTitle,
                         scanMode = session.scanMode,
-                        applyTimestamp = session.applyTimestamp
+                        applyTimestamp = session.applyTimestamp,
+                        studioSessionId = session.sessionId
                     )
                 }
 
@@ -1083,6 +1088,7 @@ class BestScanViewModel internal constructor(
 
                 when (result) {
                     is OperationResult.Success -> {
+                        onBeforeStudioDraftCleanupForTest?.invoke()
                         pendingRetakePageIndex = null
                         kotlinx.coroutines.withContext(Dispatchers.IO) {
                             draftPersistMutex.lock()

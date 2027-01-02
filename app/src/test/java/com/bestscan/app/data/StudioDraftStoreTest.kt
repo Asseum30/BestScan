@@ -380,4 +380,133 @@ class StudioDraftStoreTest {
         assertNotNull(restored)
         assertEquals("V1", restored!!.currentTitle)
     }
+
+    @Test
+    fun reconcile_alreadyCommittedSessionId_retiresDraftWithoutConfusingDistinctScans() {
+        val crypto = createTestCryptoEngine()
+        val root = File(tempFolder.root, "studio_drafts_idempotent")
+        val store = StudioDraftStore(root, crypto, crypto::decryptToBytes, crypto::writeEncryptedBytes)
+
+        val dir = store.createSessionDir("scan")
+        val page = File(dir, "p1.jpg").apply { writeBytes(byteArrayOf(11, 22, 33)) }
+        val draft = PersistedStudioDraft(
+            sessionId = "op-session-alpha",
+            sessionDir = dir,
+            initialTitle = "Receipt",
+            currentTitle = "Receipt",
+            scanMode = "PDF",
+            applyTimestamp = false,
+            editingExistingDocId = null,
+            sourcePdfPath = null,
+            sourcePageCount = 1,
+            canRetake = true,
+            selectedPageIndex = 0,
+            isLockedSource = false,
+            pages = listOf(StudioPageState(sourceFile = page))
+        )
+        assertTrue(store.saveManifest(draft))
+
+        // Another document with IDENTICAL title, timestamp, and pageCount, but DIFFERENT studioSessionId,
+        // MUST NOT retire this draft!
+        val distinctSameTitleDoc = ScannedDocument(
+            id = "doc-other",
+            name = "Receipt",
+            pdfPath = "/tmp/other.pdf",
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 1000L,
+            studioSessionId = "op-session-other"
+        )
+        val stillLive = store.reconcileAndLoadDraft(listOf(distinctSameTitleDoc))
+        assertNotNull("Distinct scan with same title/pageCount must NOT be confused with this session", stillLive)
+        assertEquals("op-session-alpha", stillLive!!.sessionId)
+
+        // Once a library doc with matching studioSessionId exists -> proven committed -> retired cleanly!
+        val committedDoc = ScannedDocument(
+            id = "doc-alpha",
+            name = "Receipt",
+            pdfPath = "/tmp/alpha.pdf",
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 1000L,
+            studioSessionId = "op-session-alpha"
+        )
+        assertNull(store.reconcileAndLoadDraft(listOf(distinctSameTitleDoc, committedDoc)))
+        assertEquals(DraftReconcileOutcomeKind.PROVEN_RETIRED, store.lastReconcileOutcome)
+        assertFalse("Already-committed draft manifest must be retired", store.hasPendingManifest())
+        assertFalse("Already-committed draft sessionDir must be cleaned up", dir.exists())
+    }
+
+    @Test
+    fun reconcile_alreadyCommittedRenameOnlyEditBySessionId_retiresDraft() {
+        val crypto = createTestCryptoEngine()
+        val root = File(tempFolder.root, "studio_drafts_rename_commit")
+        val store = StudioDraftStore(root, crypto, crypto::decryptToBytes, crypto::writeEncryptedBytes)
+
+        val dir = store.createSessionDir("doc")
+        val page = File(dir, "p1.jpg").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+        val draft = PersistedStudioDraft(
+            sessionId = "op-rename-42",
+            sessionDir = dir,
+            initialTitle = "OldName",
+            currentTitle = "NewName",
+            scanMode = "PDF",
+            applyTimestamp = false,
+            editingExistingDocId = "doc-42",
+            sourcePdfPath = "/tmp/same_path.pdf",
+            sourcePageCount = 1,
+            canRetake = false,
+            selectedPageIndex = 0,
+            isLockedSource = false,
+            pages = listOf(StudioPageState(sourceFile = page, sourcePageIndex = 0))
+        )
+        assertTrue(store.saveManifest(draft))
+
+        // Same pdfPath & pageCount (rename-only), but studioSessionId matches -> proven committed!
+        val committedRenamed = ScannedDocument(
+            id = "doc-42",
+            name = "NewName",
+            pdfPath = "/tmp/same_path.pdf",
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 1L,
+            studioSessionId = "op-rename-42"
+        )
+        assertNull(store.reconcileAndLoadDraft(listOf(committedRenamed)))
+        assertEquals(DraftReconcileOutcomeKind.PROVEN_RETIRED, store.lastReconcileOutcome)
+        assertFalse(dir.exists())
+    }
+
+    @Test
+    fun metadataStore_roundTripsStudioSessionIdAndPreservesLegacyEntriesWithoutIt() = kotlinx.coroutines.runBlocking {
+        val baseDir = tempFolder.newFolder("meta_session_id")
+        val pdf1 = File(baseDir, "doc1.pdf").apply { writeText("pdf1") }
+        val pdf2 = File(baseDir, "doc2.pdf").apply { writeText("pdf2") }
+        val store = MetadataStore(baseDir)
+
+        val docWithSession = ScannedDocument(
+            id = "d1",
+            name = "WithSession",
+            pdfPath = pdf1.absolutePath,
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 200L,
+            studioSessionId = "sess-uuid-999"
+        )
+        val docLegacy = ScannedDocument(
+            id = "d2",
+            name = "Legacy",
+            pdfPath = pdf2.absolutePath,
+            thumbnailPath = null,
+            pageCount = 1,
+            createdAt = 100L,
+            studioSessionId = null
+        )
+        assertTrue(store.mutateDocuments(syncBackup = true) { listOf(docWithSession, docLegacy) } is StorageReadResult.Success)
+
+        val reloaded = (MetadataStore(baseDir).readDocuments() as StorageReadResult.Success).data
+        assertEquals(2, reloaded.size)
+        assertEquals("sess-uuid-999", reloaded.first { it.id == "d1" }.studioSessionId)
+        assertNull(reloaded.first { it.id == "d2" }.studioSessionId)
+    }
 }

@@ -781,7 +781,8 @@ class MetadataStore(private val baseDir: File) {
                         fileSizeBytes = pdfFile.length(),
                         folderId = obj.optString("folderId", "").ifEmpty { null },
                         tags = tags,
-                        pinHash = effectiveHash
+                        pinHash = effectiveHash,
+                        studioSessionId = obj.optString("studioSessionId", "").ifEmpty { null }
                     )
                 )
             }
@@ -804,6 +805,9 @@ class MetadataStore(private val baseDir: File) {
                     put("fileSizeBytes", doc.fileSizeBytes)
                     put("folderId", doc.folderId ?: "")
                     put("pinHash", doc.pinHash ?: "")
+                    if (!doc.studioSessionId.isNullOrBlank()) {
+                        put("studioSessionId", doc.studioSessionId)
+                    }
                     put("tags", JSONArray(doc.tags))
                 }
             )

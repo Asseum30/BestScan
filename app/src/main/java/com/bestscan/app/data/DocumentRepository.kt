@@ -257,13 +257,20 @@ class DocumentRepository(private val context: Context) {
         }
     }
 
+    suspend fun findDocumentByStudioSessionId(studioSessionId: String): ScannedDocument? = withContext(Dispatchers.IO) {
+        if (studioSessionId.isBlank()) return@withContext null
+        val docs = (store.readDocuments() as? StorageReadResult.Success)?.data ?: return@withContext null
+        docs.find { it.studioSessionId == studioSessionId && isNonEmptyFile(File(it.pdfPath)) }
+    }
+
     private suspend fun insertDocument(
         name: String,
         pdfFile: File,
         pageCount: Int,
         scanMode: String,
         folderId: String? = null,
-        pinHash: String? = null
+        pinHash: String? = null,
+        studioSessionId: String? = null
     ): ScannedDocument? {
         val id = UUID.randomUUID().toString()
         val thumbFile = File(docsDir, "thumb_$id.jpg")
@@ -307,7 +314,8 @@ class DocumentRepository(private val context: Context) {
                     scanMode = scanMode,
                     fileSizeBytes = pdfFile.length(),
                     folderId = folderId,
-                    pinHash = pinHash
+                    pinHash = pinHash,
+                    studioSessionId = studioSessionId?.ifBlank { null }
                 )
 
                 // If both indexes were absent while older unindexed files already sit on disk,
@@ -317,8 +325,26 @@ class DocumentRepository(private val context: Context) {
                     refreshUnindexedRecoveryState()
                 }
 
-                val res = store.mutateDocuments(syncBackup = true) { listOf(newDoc) + it }
-                if (res is StorageReadResult.Success && isNonEmptyFile(pdfFile)) {
+                var alreadyCommitted: ScannedDocument? = null
+                val res = store.mutateDocuments(syncBackup = true) { list ->
+                    val existing = if (!newDoc.studioSessionId.isNullOrBlank()) {
+                        list.find { it.studioSessionId == newDoc.studioSessionId }
+                    } else {
+                        null
+                    }
+                    if (existing != null) {
+                        alreadyCommitted = existing
+                        list
+                    } else {
+                        listOf(newDoc) + list
+                    }
+                }
+                if (alreadyCommitted != null) {
+                    // Idempotent retry: original commit already succeeded; clean up duplicate candidate files
+                    cleanupUncommittedOutputs(pdfFile, thumbFile)
+                    committed = true
+                    alreadyCommitted
+                } else if (res is StorageReadResult.Success && isNonEmptyFile(pdfFile)) {
                     committed = true
                     newDoc
                 } else {
@@ -661,9 +687,13 @@ class DocumentRepository(private val context: Context) {
         title: String,
         imageFiles: List<File>,
         scanMode: String = "PDF",
-        applyTimestamp: Boolean = false
+        applyTimestamp: Boolean = false,
+        studioSessionId: String? = null
     ): ScannedDocument? = withContext(Dispatchers.IO) {
         if (imageFiles.isEmpty()) return@withContext null
+        if (!studioSessionId.isNullOrBlank()) {
+            findDocumentByStudioSessionId(studioSessionId)?.let { return@withContext it }
+        }
         val stamp = uniqueFileStamp()
         val pdfFile = File(docsDir, "BestScan_$stamp.pdf")
         withInFlightOutputs(pdfFile) {
@@ -685,7 +715,13 @@ class DocumentRepository(private val context: Context) {
                     return@withInFlightOutputs null
                 }
                 val cleanName = title.trim().ifBlank { "BestScan ${displayStamp()}" }
-                val doc = insertDocument(cleanName, pdfFile, outcome.totalPages, scanMode)
+                val doc = insertDocument(
+                    name = cleanName,
+                    pdfFile = pdfFile,
+                    pageCount = outcome.totalPages,
+                    scanMode = scanMode,
+                    studioSessionId = studioSessionId
+                )
                 if (doc != null) {
                     committed = true
                 } else {
@@ -775,12 +811,17 @@ class DocumentRepository(private val context: Context) {
         pages: List<com.bestscan.app.util.StudioPageState>,
         newName: String,
         expectedSourcePdfPath: String? = null,
-        expectedSourcePageCount: Int? = null
+        expectedSourcePageCount: Int? = null,
+        studioSessionId: String? = null
     ): ScannedDocument? = withContext(Dispatchers.IO) {
         if (pages.isEmpty()) return@withContext null
         pinCrypto.withDocumentLock(sourceDoc.id) {
             val latestSource = (store.readDocuments() as? StorageReadResult.Success)
                 ?.data?.find { it.id == sourceDoc.id } ?: return@withDocumentLock null
+            // Idempotent retry: this Studio session's edit already committed
+            if (!studioSessionId.isNullOrBlank() && latestSource.studioSessionId == studioSessionId) {
+                return@withDocumentLock latestSource
+            }
             if (expectedSourcePdfPath != null && latestSource.pdfPath != expectedSourcePdfPath) {
                 return@withDocumentLock null
             }
@@ -799,7 +840,10 @@ class DocumentRepository(private val context: Context) {
 
             if (pagesUnchanged) {
                 // Rename-only save: update metadata only, leaving PDF bytes, path, and lock state untouched
-                val renamed = latestSource.copy(name = cleanName)
+                val renamed = latestSource.copy(
+                    name = cleanName,
+                    studioSessionId = studioSessionId?.ifBlank { null } ?: latestSource.studioSessionId
+                )
                 val res = store.mutateDocuments(syncBackup = true) { list ->
                     list.map { if (it.id == latestSource.id) renamed else it }
                 }
@@ -830,7 +874,8 @@ class DocumentRepository(private val context: Context) {
                         newPdf = newPdf,
                         newThumbFile = newThumbFile,
                         pageCount = outcome.totalPages,
-                        newName = cleanName
+                        newName = cleanName,
+                        studioSessionId = studioSessionId
                     )
                     if (committedDoc != null) {
                         committed = true
@@ -853,7 +898,8 @@ class DocumentRepository(private val context: Context) {
         newPdf: File,
         newThumbFile: File,
         pageCount: Int,
-        newName: String
+        newName: String,
+        studioSessionId: String? = null
     ): ScannedDocument? {
         val hasThumb = PdfTools.generateThumbnail(newPdf, newThumbFile) && isNonEmptyFile(newThumbFile)
         if (!hasThumb) runCatching { newThumbFile.delete() }
@@ -887,7 +933,8 @@ class DocumentRepository(private val context: Context) {
             pdfPath = newPdf.absolutePath,
             thumbnailPath = verifiedThumbPath,
             pageCount = pageCount,
-            fileSizeBytes = newPdf.length()
+            fileSizeBytes = newPdf.length(),
+            studioSessionId = studioSessionId?.ifBlank { null } ?: latestSource.studioSessionId
         )
         val res = store.mutateDocuments(syncBackup = true) { list ->
             list.map { if (it.id == latestSource.id) updated else it }

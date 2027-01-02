@@ -268,10 +268,11 @@ class StudioDraftStore(
                 lastReconcileOutcome = DraftReconcileOutcomeKind.PROVEN_RETIRED
                 return null
             }
-            val alreadyReplaced = (parsed.sourcePdfPath != null && doc.pdfPath != parsed.sourcePdfPath) ||
+            val alreadyReplaced = doc.studioSessionId == parsed.sessionId ||
+                (parsed.sourcePdfPath != null && doc.pdfPath != parsed.sourcePdfPath) ||
                 (parsed.sourcePageCount > 0 && doc.pageCount != parsed.sourcePageCount)
             if (alreadyReplaced) {
-                // Proven retirement: document has moved on to a newer committed revision.
+                // Proven retirement: document edit already committed or moved to a newer revision.
                 retireDraft(parsed.sessionDir)
                 lastReconcileOutcome = DraftReconcileOutcomeKind.PROVEN_RETIRED
                 return null
@@ -280,6 +281,16 @@ class StudioDraftStore(
                 // Security protection: target document is now locked, so retire any plaintext draft.
                 retireDraft(parsed.sessionDir)
                 lastReconcileOutcome = DraftReconcileOutcomeKind.INVALID_QUARANTINED
+                return null
+            }
+        } else {
+            // New scan draft: check durable operation identity (studioSessionId) strictly.
+            // Never infer identity from shared title, timestamps, or page count.
+            val alreadyCommitted = parsed.sessionId.isNotBlank() &&
+                libraryDocs.any { it.studioSessionId == parsed.sessionId }
+            if (alreadyCommitted) {
+                retireDraft(parsed.sessionDir)
+                lastReconcileOutcome = DraftReconcileOutcomeKind.PROVEN_RETIRED
                 return null
             }
         }

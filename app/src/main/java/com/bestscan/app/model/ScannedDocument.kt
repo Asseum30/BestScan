@@ -15,7 +15,8 @@ data class ScannedDocument(
     val fileSizeBytes: Long = 0L,
     val folderId: String? = null,
     val tags: List<String> = emptyList(),
-    val pinHash: String? = null
+    val pinHash: String? = null,
+    val studioSessionId: String? = null
 ) {
     val isLocked: Boolean
         get() = !pinHash.isNullOrBlank()
