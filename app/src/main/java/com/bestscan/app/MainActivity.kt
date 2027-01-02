@@ -193,16 +193,18 @@ internal fun BestScanAppHost(
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
+    fun errorMessageFor(kind: OperationErrorKind): String = when (kind) {
+        OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF -> s.errorCorruptPdf
+        OperationErrorKind.NO_APP_TO_HANDLE -> s.errorNoApp
+        OperationErrorKind.METADATA_CORRUPTED -> s.errorMetadataCorrupted
+        OperationErrorKind.LOW_STORAGE -> s.errorLowStorage
+        OperationErrorKind.CRYPTO_UNAVAILABLE -> s.errorCryptoUnavailable
+        OperationErrorKind.PROTECTION_RECOVERY_REQUIRED -> s.errorProtectionRecoveryRequired
+        OperationErrorKind.GENERIC -> s.errorGeneric
+    }
+
     fun showError(kind: OperationErrorKind) {
-        val msg = when (kind) {
-            OperationErrorKind.CORRUPT_OR_ENCRYPTED_PDF -> s.errorCorruptPdf
-            OperationErrorKind.NO_APP_TO_HANDLE -> s.errorNoApp
-            OperationErrorKind.METADATA_CORRUPTED -> s.errorMetadataCorrupted
-            OperationErrorKind.LOW_STORAGE -> s.errorLowStorage
-            OperationErrorKind.CRYPTO_UNAVAILABLE -> s.errorCryptoUnavailable
-            OperationErrorKind.PROTECTION_RECOVERY_REQUIRED -> s.errorProtectionRecoveryRequired
-            OperationErrorKind.GENERIC -> s.errorGeneric
-        }
+        val msg = errorMessageFor(kind)
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg)
@@ -385,7 +387,10 @@ internal fun BestScanAppHost(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
-                ?: return@rememberLauncherForActivityResult
+            if (scanResult == null) {
+                if (vm.isStudioRetakePending) vm.handleStudioRetakeCancelled(OperationErrorKind.GENERIC)
+                return@rememberLauncherForActivityResult
+            }
             vm.handleScanResult(
                 pdfUri = scanResult.pdf?.uri,
                 pdfPageCount = scanResult.pdf?.pageCount ?: 0,
@@ -395,6 +400,9 @@ internal fun BestScanAppHost(
                 },
                 onError = ::showError
             )
+        } else if (vm.isStudioRetakePending) {
+            // Camera cancelled or permission denied: keep existing Studio draft & edits intact
+            vm.handleStudioRetakeCancelled()
         }
     }
 
@@ -441,9 +449,21 @@ internal fun BestScanAppHost(
             .addOnSuccessListener { intentSender ->
                 runCatching {
                     scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-                }.onFailure { showError(OperationErrorKind.GENERIC) }
+                }.onFailure {
+                    if (vm.isStudioRetakePending) {
+                        vm.handleStudioRetakeCancelled(OperationErrorKind.GENERIC)
+                    } else {
+                        showError(OperationErrorKind.GENERIC)
+                    }
+                }
             }
-            .addOnFailureListener { showError(OperationErrorKind.GENERIC) }
+            .addOnFailureListener {
+                if (vm.isStudioRetakePending) {
+                    vm.handleStudioRetakeCancelled(OperationErrorKind.GENERIC)
+                } else {
+                    showError(OperationErrorKind.GENERIC)
+                }
+            }
     }
 
     fun launchQrScanner() {
@@ -605,6 +625,7 @@ internal fun BestScanAppHost(
         wordExportDoc,
         ocrSourceDoc,
         studioEditingDoc,
+        state.studioLockedHidden,
         state.sessionUnlockedDocIds,
         state.inconsistentProtectionDocIds
     ) {
@@ -617,7 +638,7 @@ internal fun BestScanAppHost(
                 pageEditorDoc,
                 wordExportDoc,
                 ocrSourceDoc,
-                studioEditingDoc
+                studioEditingDoc.takeIf { !state.studioLockedHidden }
             ),
             sessionUnlockedDocIds = state.sessionUnlockedDocIds,
             unavailableDocIds = state.inconsistentProtectionDocIds
@@ -637,7 +658,8 @@ internal fun BestScanAppHost(
                     if (docForPageEditorId in idsToClearOnCancel) docForPageEditorId = null
                     if (docForWordExportId in idsToClearOnCancel) docForWordExportId = null
                     if (state.quickOcrSourceDocId in idsToClearOnCancel) vm.clearQuickOcr()
-                    if (studioSession?.editingExistingDocId in idsToClearOnCancel) vm.cancelStudioSession()
+                    // Hide locked Studio draft securely without discarding edits or looping PIN prompts
+                    if (studioSession?.editingExistingDocId in idsToClearOnCancel) vm.hideLockedStudioDraft()
                 },
                 onAllUnlocked = { /* Each verified doc is added to sessionUnlockedDocIds in PinDialog.onSuccess */ }
             )
@@ -648,20 +670,22 @@ internal fun BestScanAppHost(
         LockPolicy.isAuthorizedInSession(it, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)
     }
     val authorizedStudioSession = studioSession?.takeIf { session ->
-        session.editingExistingDocId == null ||
-            (
-                studioEditingDoc != null &&
-                    LockPolicy.isAuthorizedInSession(
-                        studioEditingDoc,
-                        state.sessionUnlockedDocIds,
-                        state.inconsistentProtectionDocIds
+        !state.studioLockedHidden && (
+            session.editingExistingDocId == null ||
+                (
+                    studioEditingDoc != null &&
+                        LockPolicy.isAuthorizedInSession(
+                            studioEditingDoc,
+                            state.sessionUnlockedDocIds,
+                            state.inconsistentProtectionDocIds
+                        )
                     )
-                )
+            )
     }
 
     // Protect locked-document screens, PIN entry, and Recent Apps previews with FLAG_SECURE
     val protectScreenContent = (authorizedActiveDoc?.isLocked == true) ||
-        (authorizedStudioSession != null && studioEditingDoc?.isLocked == true) ||
+        (authorizedStudioSession != null && (studioEditingDoc?.isLocked == true || authorizedStudioSession.isLockedSource)) ||
         (shareDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(shareDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (watermarkDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(watermarkDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
         (signatureDoc?.isLocked == true && LockPolicy.isAuthorizedInSession(signatureDoc, state.sessionUnlockedDocIds, state.inconsistentProtectionDocIds)) ||
@@ -683,30 +707,36 @@ internal fun BestScanAppHost(
     }
 
     if (authorizedStudioSession != null) {
+        val executeStudioSave: (Boolean) -> Unit = { shareAfterSave ->
+            vm.completeStudioSession(
+                shareAfterSave = shareAfterSave,
+                onSaved = { savedDoc, openShare ->
+                    scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
+                    if (openShare) {
+                        requireUnlocked(savedDoc) { shareSheetDocId = it.id }
+                    }
+                },
+                onError = { /* Error is rendered visibly inside PostScanEditorScreen with Retry */ }
+            )
+        }
         PostScanEditorScreen(
-            initialPageFiles = authorizedStudioSession.pageFiles,
-            initialTitle = authorizedStudioSession.initialTitle,
-            canRetake = authorizedStudioSession.canRetake,
-            isSaving = state.isBusy,
-            onCancel = { vm.cancelStudioSession() },
-            onRetake = {
-                vm.cancelStudioSession()
-                launchDocumentScanner(vm.pendingScanMode)
+            session = authorizedStudioSession,
+            isSaving = state.isStudioSaving,
+            errorMessage = authorizedStudioSession.errorKind?.let(::errorMessageFor),
+            onDismissError = vm::dismissStudioError,
+            onRetrySave = { executeStudioSave(authorizedStudioSession.pendingRetryShareAfterSave) },
+            onUpdatePage = vm::updateStudioPage,
+            onApplySignature = vm::applyStudioSignature,
+            onSelectPage = vm::selectStudioPage,
+            onDeletePage = vm::deleteStudioPage,
+            onUpdateTitle = vm::updateStudioTitle,
+            onConfirmDiscard = vm::cancelStudioSession,
+            onRetake = { pageIndex ->
+                // Preserve existing draft until replacement scan succeeds
+                vm.prepareStudioRetake(pageIndex)
+                launchDocumentScanner(ScanModeRequest.DOCUMENT)
             },
-            onComplete = { editedPages, title, shareAfterSave ->
-                vm.completeStudioSession(
-                    pages = editedPages,
-                    title = title,
-                    shareAfterSave = shareAfterSave,
-                    onSaved = { savedDoc, openShare ->
-                        scope.launch { snackbarHostState.showSnackbar(s.savedSuccess) }
-                        if (openShare) {
-                            requireUnlocked(savedDoc) { shareSheetDocId = it.id }
-                        }
-                    },
-                    onError = ::showError
-                )
-            }
+            onComplete = executeStudioSave
         )
     } else if (authorizedActiveDoc != null) {
         PdfViewerScreen(
@@ -868,6 +898,44 @@ internal fun BestScanAppHost(
                                 text = s.errorMissingIndexRecovery,
                                 style = MaterialTheme.typography.bodySmall
                             )
+                        }
+                    }
+                }
+
+                if (state.studioSession != null && state.studioLockedHidden) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = s.studioLockedDraftTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = s.studioLockedDraftBody,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End
+                            ) {
+                                TextButton(onClick = vm::cancelStudioSession) {
+                                    Text(s.studioDiscard, color = MaterialTheme.colorScheme.error)
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(onClick = vm::resumeLockedStudioDraft) {
+                                    Text(s.studioResumeDraft)
+                                }
+                            }
                         }
                     }
                 }

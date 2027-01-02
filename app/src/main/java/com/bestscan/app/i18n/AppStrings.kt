@@ -248,7 +248,15 @@ data class AppStrings(
     val studioPageTitleHint: String,
     val studioEditChoiceTitle: String,
     val studioEditChoiceStudio: String,
-    val studioEditChoicePages: String
+    val studioEditChoicePages: String,
+    val studioDiscardTitle: String,
+    val studioDiscardScanBody: String,
+    val studioDiscardEditBody: String,
+    val studioContinueEditing: String,
+    val studioDiscard: String,
+    val studioLockedDraftTitle: String,
+    val studioLockedDraftBody: String,
+    val studioResumeDraft: String
 )
 
 val LocalAppLanguage = staticCompositionLocalOf { AppLanguage.EN }
@@ -434,7 +442,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "اكتب عنوان الصفحة...",
         studioEditChoiceTitle = "اختر طريقة التعديل",
         studioEditChoiceStudio = "استوديو التعديل (فلاتر، قص، ممحاة، رسم)",
-        studioEditChoicePages = "إعادة ترتيب أو استخراج الصفحات"
+        studioEditChoicePages = "إعادة ترتيب أو استخراج الصفحات",
+        studioDiscardTitle = "تجاهل التغييرات غير المحفوظة؟",
+        studioDiscardScanBody = "لم يتم حفظ هذا المستند الممسوح بعد. سيؤدي التجاهل إلى حذفه نهائياً.",
+        studioDiscardEditBody = "ستفقد تعديلاتك غير المحفوظة إذا أغلقت المحرر.",
+        studioContinueEditing = "متابعة التعديل",
+        studioDiscard = "تجاهل",
+        studioLockedDraftTitle = "مسودة محمية متوقفة مؤقتاً",
+        studioLockedDraftBody = "افتح القفل لمتابعة تعديل مستندك المحمي، أو تجاهل المسودة.",
+        studioResumeDraft = "استئناف"
     )
 
     AppLanguage.EN -> AppStrings(
@@ -616,7 +632,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "Enter page header title...",
         studioEditChoiceTitle = "Choose edit mode",
         studioEditChoiceStudio = "Studio Editor (Filters, Crop, Markup)",
-        studioEditChoicePages = "Reorder or Extract Pages"
+        studioEditChoicePages = "Reorder or Extract Pages",
+        studioDiscardTitle = "Discard unsaved changes?",
+        studioDiscardScanBody = "This scanned document has not been saved yet. Discarding will permanently remove it.",
+        studioDiscardEditBody = "Your unsaved edits will be lost if you close the editor.",
+        studioContinueEditing = "Continue editing",
+        studioDiscard = "Discard",
+        studioLockedDraftTitle = "Protected draft paused",
+        studioLockedDraftBody = "Unlock to resume editing your protected document, or discard the draft.",
+        studioResumeDraft = "Resume"
     )
 
     AppLanguage.FR -> AppStrings(
@@ -798,7 +822,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "Saisir le titre de la page...",
         studioEditChoiceTitle = "Choisir le mode d'édition",
         studioEditChoiceStudio = "Éditeur studio (Filtres, recadrage, annotation)",
-        studioEditChoicePages = "Réorganiser ou extraire les pages"
+        studioEditChoicePages = "Réorganiser ou extraire les pages",
+        studioDiscardTitle = "Ignorer les modifications non enregistrées ?",
+        studioDiscardScanBody = "Ce document numérisé n'a pas encore été enregistré. L'ignorer le supprimera définitivement.",
+        studioDiscardEditBody = "Vos modifications non enregistrées seront perdues si vous fermez l'éditeur.",
+        studioContinueEditing = "Continuer l'édition",
+        studioDiscard = "Ignorer",
+        studioLockedDraftTitle = "Brouillon protégé en pause",
+        studioLockedDraftBody = "Déverrouillez pour reprendre l'édition de votre document protégé, ou ignorez le brouillon.",
+        studioResumeDraft = "Reprendre"
     )
 
     AppLanguage.DE -> AppStrings(
@@ -980,7 +1012,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "Seitentitel eingeben...",
         studioEditChoiceTitle = "Bearbeitungsmodus wählen",
         studioEditChoiceStudio = "Studio-Editor (Filter, Zuschnitt, Markierung)",
-        studioEditChoicePages = "Seiten neu anordnen oder extrahieren"
+        studioEditChoicePages = "Seiten neu anordnen oder extrahieren",
+        studioDiscardTitle = "Ungespeicherte Änderungen verwerfen?",
+        studioDiscardScanBody = "Dieser Scan wurde noch nicht gespeichert. Beim Verwerfen geht er dauerhaft verloren.",
+        studioDiscardEditBody = "Wenn Sie den Editor schließen, gehen ungespeicherte Änderungen verloren.",
+        studioContinueEditing = "Weiter bearbeiten",
+        studioDiscard = "Verwerfen",
+        studioLockedDraftTitle = "Geschützter Entwurf pausiert",
+        studioLockedDraftBody = "Entsperren Sie das geschützte Dokument, um weiterzubearbeiten, oder verwerfen Sie den Entwurf.",
+        studioResumeDraft = "Fortsetzen"
     )
 
     AppLanguage.ES -> AppStrings(
@@ -1162,7 +1202,15 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "Escribe el título de la página...",
         studioEditChoiceTitle = "Elegir modo de edición",
         studioEditChoiceStudio = "Editor de estudio (Filtros, recorte, anotación)",
-        studioEditChoicePages = "Reordenar o extraer páginas"
+        studioEditChoicePages = "Reordenar o extraer páginas",
+        studioDiscardTitle = "¿Descartar cambios sin guardar?",
+        studioDiscardScanBody = "Este documento escaneado aún no se ha guardado. Si lo descartas, se perderá permanentemente.",
+        studioDiscardEditBody = "Si cierras el editor, perderás tus cambios sin guardar.",
+        studioContinueEditing = "Seguir editando",
+        studioDiscard = "Descartar",
+        studioLockedDraftTitle = "Borrador protegido en pausa",
+        studioLockedDraftBody = "Desbloquea para reanudar la edición de tu documento protegido o descarta el borrador.",
+        studioResumeDraft = "Reanudar"
     )
 
     AppLanguage.TR -> AppStrings(
@@ -1344,6 +1392,14 @@ fun stringsFor(language: AppLanguage): AppStrings = when (language) {
         studioPageTitleHint = "Sayfa başlığını girin...",
         studioEditChoiceTitle = "Düzenleme seçeneği",
         studioEditChoiceStudio = "Stüdyo düzenleyici (Filtre, kırpma, işaretleme)",
-        studioEditChoicePages = "Sayfaları yeniden sırala veya ayıkla"
+        studioEditChoicePages = "Sayfaları yeniden sırala veya ayıkla",
+        studioDiscardTitle = "Kaydedilmemiş değişiklikler silinsin mi?",
+        studioDiscardScanBody = "Bu taranan belge henüz kaydedilmedi. Vazgeçerseniz kalıcı olarak silinir.",
+        studioDiscardEditBody = "Düzenleyiciyi kapatırsanız kaydedilmemiş değişiklikleriniz kaybolacaktır.",
+        studioContinueEditing = "Düzenlemeye devam et",
+        studioDiscard = "Vazgeç",
+        studioLockedDraftTitle = "Korumalı taslak duraklatıldı",
+        studioLockedDraftBody = "Korumalı belgenizi düzenlemeye devam etmek için kilidi açın veya taslağı silin.",
+        studioResumeDraft = "Devam et"
     )
 }

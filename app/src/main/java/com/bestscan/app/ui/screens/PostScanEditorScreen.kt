@@ -47,8 +47,12 @@ import androidx.compose.material.icons.filled.FilterBAndW
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Title
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -71,7 +75,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,11 +111,11 @@ import com.bestscan.app.util.PdfTools
 import com.bestscan.app.util.ScanFilter
 import com.bestscan.app.util.StudioPageState
 import com.bestscan.app.util.TextOverlay
+import com.bestscan.app.viewmodel.StudioSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 private enum class StudioBottomTab {
     IMAGES,
@@ -129,49 +132,54 @@ private enum class ActiveSubTool {
 }
 
 /**
- * Post-Scan & Document Studio Editor modeled after professional mobile scanner editors:
- * - Top bar: Close (X), Document Title, Share, Done
- * - Interactive page canvas supporting live Filters, Crop handles, Smart Erase, Brush,
- *   Text Overlays, Signature, Watermark, Page Title, Rotate, and Multi-Page navigation
- * - Bottom 3-tab toolbar: Images | Markup | Page
+ * Session-state-hoisted Post-Scan & Document Studio Editor:
+ * - All draft edits (pages, order, deletions, crops, filters, rotation, strokes, overlays,
+ *   signature, watermark, page titles, document title) live in [StudioSession] inside the ViewModel
+ *   so edits survive rotation, backgrounding, PIN re-lock, and process death cleanly.
+ * - Common exit handler for system Back, back gesture, and Close button: dismisses open dialogs
+ *   or active tools first, confirms before discarding unsaved scans or modified existing documents,
+ *   and closes unchanged existing documents directly.
+ * - Surfaces actionable localized errors + Retry directly inside Studio without closing the draft.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PostScanEditorScreen(
-    initialPageFiles: List<File>,
-    initialTitle: String,
-    canRetake: Boolean,
+    session: StudioSession,
     isSaving: Boolean = false,
-    onCancel: () -> Unit,
-    onRetake: () -> Unit,
-    onComplete: (pages: List<StudioPageState>, title: String, shareAfterSave: Boolean) -> Unit
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {},
+    onRetrySave: () -> Unit = {},
+    onUpdatePage: (index: Int, transform: (StudioPageState) -> StudioPageState) -> Unit,
+    onApplySignature: (index: Int, bitmap: Bitmap) -> Unit,
+    onSelectPage: (index: Int) -> Unit,
+    onDeletePage: (index: Int) -> Unit,
+    onUpdateTitle: (newTitle: String) -> Unit,
+    onConfirmDiscard: () -> Unit,
+    onRetake: (pageIndex: Int) -> Unit,
+    onComplete: (shareAfterSave: Boolean) -> Unit
 ) {
     val s = LocalAppStrings.current
     val currentAppLanguage = LocalAppLanguage.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val pages = remember(initialPageFiles) {
-        mutableStateListOf<StudioPageState>().apply {
-            initialPageFiles.forEach { add(StudioPageState(sourceFile = it)) }
-        }
-    }
-    var currentIndex by remember(initialPageFiles) { mutableIntStateOf(0) }
-    var docTitle by remember(initialTitle) { mutableStateOf(initialTitle) }
+    val pages = session.pages
+    val safeIndex = session.safeSelectedIndex
+    val currentPage = pages.getOrNull(safeIndex)
+    val docTitle = session.currentTitle
+
+    // Ephemeral UI chrome states (tool selection & open modals; never hold committed edits)
     var selectedTab by remember { mutableStateOf(StudioBottomTab.IMAGES) }
     var activeSubTool by remember { mutableStateOf(ActiveSubTool.NONE) }
-
-    // Brush / Smart Erase live drawing state
     var brushColor by remember { mutableStateOf(Color(0xFFEF4444)) }
     var brushWidthFraction by remember { mutableFloatStateOf(0.018f) }
     val activeStrokePoints = remember { mutableStateListOf<Pair<Float, Float>>() }
+    var draftCrop by remember(currentPage?.id) { mutableStateOf(currentPage?.cropRect ?: NormalizedCropRect()) }
 
-    // Crop draft state
-    var draftCrop by remember { mutableStateOf(NormalizedCropRect()) }
-
-    // Dialog states
+    // Modal dialogs
+    var showDiscardConfirmDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
-    var renameInput by remember { mutableStateOf(initialTitle) }
+    var renameInput by remember(docTitle) { mutableStateOf(docTitle) }
     var showSignatureDialog by remember { mutableStateOf(false) }
     var showWatermarkDialog by remember { mutableStateOf(false) }
     var showAddTextDialog by remember { mutableStateOf(false) }
@@ -182,21 +190,20 @@ fun PostScanEditorScreen(
     var isRunningOcr by remember { mutableStateOf(false) }
     var ocrResultText by remember { mutableStateOf<String?>(null) }
 
-    val safeIndex = currentIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-    val currentPage = pages.getOrNull(safeIndex)
-
-    // Preview bitmap rendered off the main thread whenever current page edits change
+    // Preview bitmap rendered off main thread from the ViewModel-backed StudioPageState
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isRenderingPreview by remember { mutableStateOf(false) }
 
     LaunchedEffect(
         currentPage?.id,
+        currentPage?.sourceFile?.absolutePath,
         currentPage?.filter,
         currentPage?.rotationDegrees,
         currentPage?.cropRect,
         currentPage?.strokes,
         currentPage?.textOverlays,
         currentPage?.signatureBitmap,
+        currentPage?.signatureFilePath,
         currentPage?.watermarkText,
         currentPage?.pageTitle
     ) {
@@ -209,7 +216,6 @@ fun PostScanEditorScreen(
         previewBitmap = rendered
         isRenderingPreview = false
         if (old != null && old !== rendered && !old.isRecycled) {
-            // Delay recycle slightly by leaving GC or letting old detach cleanly
             old.recycle()
         }
     }
@@ -221,33 +227,40 @@ fun PostScanEditorScreen(
         }
     }
 
-    fun updateCurrentPage(transform: (StudioPageState) -> StudioPageState) {
-        if (safeIndex in pages.indices) {
-            pages[safeIndex] = transform(pages[safeIndex])
+    // Unified exit handler for Close (X), system Back button, and Back gesture
+    fun handleExitRequest() {
+        if (isSaving) return
+        when {
+            showDiscardConfirmDialog -> showDiscardConfirmDialog = false
+            showRenameDialog -> showRenameDialog = false
+            showSignatureDialog -> showSignatureDialog = false
+            showWatermarkDialog -> showWatermarkDialog = false
+            showAddTextDialog -> showAddTextDialog = false
+            showPageTitleDialog -> showPageTitleDialog = false
+            ocrResultText != null -> ocrResultText = null
+            activeSubTool != ActiveSubTool.NONE -> activeSubTool = ActiveSubTool.NONE
+            session.needsDiscardConfirmation -> showDiscardConfirmDialog = true
+            else -> onConfirmDiscard()
         }
     }
 
-    // System Back closes active sub-tool first, then cancels the studio cleanly without exiting app
-    BackHandler {
-        if (activeSubTool != ActiveSubTool.NONE) {
-            activeSubTool = ActiveSubTool.NONE
-        } else if (!isSaving) {
-            onCancel()
-        }
-    }
+    BackHandler(onBack = ::handleExitRequest)
 
     Scaffold(
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = { if (!isSaving) onCancel() }) {
+                    IconButton(
+                        enabled = !isSaving,
+                        onClick = ::handleExitRequest
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = s.close)
                     }
                 },
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.clickable(enabled = !isSaving) {
                             renameInput = docTitle
                             showRenameDialog = true
                         }
@@ -267,13 +280,13 @@ fun PostScanEditorScreen(
                 actions = {
                     IconButton(
                         enabled = !isSaving && pages.isNotEmpty(),
-                        onClick = { onComplete(pages.toList(), docTitle.ifBlank { initialTitle }, true) }
+                        onClick = { onComplete(true) }
                     ) {
                         Icon(Icons.Default.Share, contentDescription = s.share)
                     }
                     Button(
                         enabled = !isSaving && pages.isNotEmpty(),
-                        onClick = { onComplete(pages.toList(), docTitle.ifBlank { initialTitle }, false) },
+                        onClick = { onComplete(false) },
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.padding(end = 8.dp)
                     ) {
@@ -322,7 +335,8 @@ fun PostScanEditorScreen(
                                 ).forEach { (filter, label) ->
                                     FilterChip(
                                         selected = currentFilter == filter,
-                                        onClick = { updateCurrentPage { it.copy(filter = filter) } },
+                                        enabled = !isSaving,
+                                        onClick = { onUpdatePage(safeIndex) { it.copy(filter = filter) } },
                                         label = { Text(label) }
                                     )
                                 }
@@ -343,13 +357,19 @@ fun PostScanEditorScreen(
                                 ) {
                                     Text(s.studioCrop, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TextButton(onClick = { draftCrop = NormalizedCropRect() }) {
+                                        TextButton(
+                                            enabled = !isSaving,
+                                            onClick = { draftCrop = NormalizedCropRect() }
+                                        ) {
                                             Text(s.studioReset)
                                         }
-                                        Button(onClick = {
-                                            updateCurrentPage { it.copy(cropRect = draftCrop.clamped()) }
-                                            activeSubTool = ActiveSubTool.NONE
-                                        }) {
+                                        Button(
+                                            enabled = !isSaving,
+                                            onClick = {
+                                                onUpdatePage(safeIndex) { it.copy(cropRect = draftCrop.clamped()) }
+                                                activeSubTool = ActiveSubTool.NONE
+                                            }
+                                        ) {
                                             Text(s.studioApply)
                                         }
                                     }
@@ -364,12 +384,14 @@ fun PostScanEditorScreen(
                                         value = draftCrop.left,
                                         onValueChange = { v -> draftCrop = draftCrop.copy(left = v.coerceIn(0f, draftCrop.right - 0.15f)) },
                                         valueRange = 0f..0.45f,
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Slider(
                                         value = 1f - draftCrop.right,
                                         onValueChange = { v -> draftCrop = draftCrop.copy(right = (1f - v).coerceIn(draftCrop.left + 0.15f, 1f)) },
                                         valueRange = 0f..0.45f,
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -383,12 +405,14 @@ fun PostScanEditorScreen(
                                         value = draftCrop.top,
                                         onValueChange = { v -> draftCrop = draftCrop.copy(top = v.coerceIn(0f, draftCrop.bottom - 0.15f)) },
                                         valueRange = 0f..0.45f,
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Slider(
                                         value = 1f - draftCrop.bottom,
                                         onValueChange = { v -> draftCrop = draftCrop.copy(bottom = (1f - v).coerceIn(draftCrop.top + 0.15f, 1f)) },
                                         valueRange = 0f..0.45f,
+                                        enabled = !isSaving,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -424,7 +448,7 @@ fun PostScanEditorScreen(
                                                     color = if (brushColor == color) MaterialTheme.colorScheme.primary else Color.White,
                                                     shape = CircleShape
                                                 )
-                                                .clickable { brushColor = color }
+                                                .clickable(enabled = !isSaving) { brushColor = color }
                                         )
                                     }
                                 } else {
@@ -438,12 +462,13 @@ fun PostScanEditorScreen(
                                     value = brushWidthFraction,
                                     onValueChange = { brushWidthFraction = it },
                                     valueRange = 0.008f..0.055f,
+                                    enabled = !isSaving,
                                     modifier = Modifier.weight(1f)
                                 )
                                 IconButton(
-                                    enabled = currentPage?.strokes?.isNotEmpty() == true,
+                                    enabled = !isSaving && currentPage?.strokes?.isNotEmpty() == true,
                                     onClick = {
-                                        updateCurrentPage { it.copy(strokes = it.strokes.dropLast(1)) }
+                                        onUpdatePage(safeIndex) { it.copy(strokes = it.strokes.dropLast(1)) }
                                     }
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = s.studioUndo)
@@ -472,7 +497,8 @@ fun PostScanEditorScreen(
                                 StudioToolAction(
                                     icon = Icons.Default.Crop,
                                     label = s.studioCrop,
-                                    selected = activeSubTool == ActiveSubTool.CROP
+                                    selected = activeSubTool == ActiveSubTool.CROP,
+                                    enabled = !isSaving
                                 ) {
                                     if (activeSubTool == ActiveSubTool.CROP) {
                                         activeSubTool = ActiveSubTool.NONE
@@ -484,7 +510,8 @@ fun PostScanEditorScreen(
                                 StudioToolAction(
                                     icon = Icons.Default.FilterBAndW,
                                     label = s.studioFilter,
-                                    selected = activeSubTool == ActiveSubTool.FILTER
+                                    selected = activeSubTool == ActiveSubTool.FILTER,
+                                    enabled = !isSaving
                                 ) {
                                     activeSubTool = if (activeSubTool == ActiveSubTool.FILTER) {
                                         ActiveSubTool.NONE
@@ -494,13 +521,15 @@ fun PostScanEditorScreen(
                                 }
                                 StudioToolAction(
                                     icon = Icons.AutoMirrored.Filled.RotateRight,
-                                    label = s.studioRotate
+                                    label = s.studioRotate,
+                                    enabled = !isSaving
                                 ) {
-                                    updateCurrentPage { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
+                                    onUpdatePage(safeIndex) { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
                                 }
                                 StudioToolAction(
                                     icon = Icons.Default.TextFields,
-                                    label = s.studioEditText
+                                    label = s.studioEditText,
+                                    enabled = !isSaving
                                 ) {
                                     val page = currentPage ?: return@StudioToolAction
                                     scope.launch {
@@ -535,7 +564,8 @@ fun PostScanEditorScreen(
                                 StudioToolAction(
                                     icon = Icons.Default.CleaningServices,
                                     label = s.studioSmartErase,
-                                    selected = activeSubTool == ActiveSubTool.SMART_ERASE
+                                    selected = activeSubTool == ActiveSubTool.SMART_ERASE,
+                                    enabled = !isSaving
                                 ) {
                                     activeSubTool = if (activeSubTool == ActiveSubTool.SMART_ERASE) {
                                         ActiveSubTool.NONE
@@ -543,12 +573,13 @@ fun PostScanEditorScreen(
                                         ActiveSubTool.SMART_ERASE
                                     }
                                 }
-                                if (canRetake) {
+                                if (session.canRetake) {
                                     StudioToolAction(
                                         icon = Icons.Default.CameraAlt,
-                                        label = s.studioRetake
+                                        label = s.studioRetake,
+                                        enabled = !isSaving
                                     ) {
-                                        onRetake()
+                                        onRetake(safeIndex)
                                     }
                                 }
                             }
@@ -556,13 +587,15 @@ fun PostScanEditorScreen(
                             StudioBottomTab.MARKUP -> {
                                 StudioToolAction(
                                     icon = Icons.Default.Draw,
-                                    label = s.sign
+                                    label = s.sign,
+                                    enabled = !isSaving
                                 ) {
                                     showSignatureDialog = true
                                 }
                                 StudioToolAction(
                                     icon = Icons.Default.TextFields,
-                                    label = s.studioAddText
+                                    label = s.studioAddText,
+                                    enabled = !isSaving
                                 ) {
                                     addTextInput = ""
                                     showAddTextDialog = true
@@ -570,7 +603,8 @@ fun PostScanEditorScreen(
                                 StudioToolAction(
                                     icon = Icons.Default.Brush,
                                     label = s.studioBrush,
-                                    selected = activeSubTool == ActiveSubTool.BRUSH
+                                    selected = activeSubTool == ActiveSubTool.BRUSH,
+                                    enabled = !isSaving
                                 ) {
                                     activeSubTool = if (activeSubTool == ActiveSubTool.BRUSH) {
                                         ActiveSubTool.NONE
@@ -580,13 +614,15 @@ fun PostScanEditorScreen(
                                 }
                                 StudioToolAction(
                                     icon = Icons.AutoMirrored.Filled.BrandingWatermark,
-                                    label = s.addWatermark
+                                    label = s.addWatermark,
+                                    enabled = !isSaving
                                 ) {
                                     showWatermarkDialog = true
                                 }
                                 StudioToolAction(
                                     icon = Icons.Default.Title,
-                                    label = s.studioPageTitle
+                                    label = s.studioPageTitle,
+                                    enabled = !isSaving
                                 ) {
                                     pageTitleInput = currentPage?.pageTitle.orEmpty()
                                     showPageTitleDialog = true
@@ -596,20 +632,23 @@ fun PostScanEditorScreen(
                             StudioBottomTab.PAGE -> {
                                 StudioToolAction(
                                     icon = Icons.Default.Title,
-                                    label = s.studioPageTitle
+                                    label = s.studioPageTitle,
+                                    enabled = !isSaving
                                 ) {
                                     pageTitleInput = currentPage?.pageTitle.orEmpty()
                                     showPageTitleDialog = true
                                 }
                                 StudioToolAction(
                                     icon = Icons.AutoMirrored.Filled.RotateRight,
-                                    label = s.studioRotate
+                                    label = s.studioRotate,
+                                    enabled = !isSaving
                                 ) {
-                                    updateCurrentPage { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
+                                    onUpdatePage(safeIndex) { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
                                 }
                                 StudioToolAction(
                                     icon = Icons.Default.Edit,
-                                    label = s.rename
+                                    label = s.rename,
+                                    enabled = !isSaving
                                 ) {
                                     renameInput = docTitle
                                     showRenameDialog = true
@@ -618,12 +657,10 @@ fun PostScanEditorScreen(
                                     StudioToolAction(
                                         icon = Icons.Default.Delete,
                                         label = s.studioDeletePage,
-                                        tint = MaterialTheme.colorScheme.error
+                                        tint = MaterialTheme.colorScheme.error,
+                                        enabled = !isSaving
                                     ) {
-                                        if (pages.size > 1 && safeIndex in pages.indices) {
-                                            pages.removeAt(safeIndex)
-                                            currentIndex = safeIndex.coerceAtMost(pages.lastIndex)
-                                        }
+                                        onDeletePage(safeIndex)
                                     }
                                 }
                             }
@@ -662,6 +699,60 @@ fun PostScanEditorScreen(
                 .background(Color(0xFF0F172A)),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Actionable localized error banner rendered directly inside Studio
+            if (!errorMessage.isNullOrBlank()) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            enabled = !isSaving,
+                            onClick = onRetrySave
+                        ) {
+                            Text(
+                                text = s.retry,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismissError,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = s.dismiss,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -672,7 +763,7 @@ fun PostScanEditorScreen(
                 val bmp = previewBitmap
                 if (bmp != null && !bmp.isRecycled) {
                     val aspect = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1)).coerceIn(0.35f, 2.5f)
-                    val isDrawingMode = activeSubTool == ActiveSubTool.BRUSH || activeSubTool == ActiveSubTool.SMART_ERASE
+                    val isDrawingMode = !isSaving && (activeSubTool == ActiveSubTool.BRUSH || activeSubTool == ActiveSubTool.SMART_ERASE)
 
                     Box(
                         modifier = Modifier
@@ -702,7 +793,7 @@ fun PostScanEditorScreen(
                                                 widthFraction = brushWidthFraction,
                                                 isEraser = activeSubTool == ActiveSubTool.SMART_ERASE
                                             )
-                                            updateCurrentPage { it.copy(strokes = it.strokes + newStroke) }
+                                            onUpdatePage(safeIndex) { it.copy(strokes = it.strokes + newStroke) }
                                             activeStrokePoints.clear()
                                         }
                                     },
@@ -788,8 +879,8 @@ fun PostScanEditorScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        enabled = safeIndex > 0,
-                        onClick = { currentIndex = (safeIndex - 1).coerceAtLeast(0) },
+                        enabled = !isSaving && safeIndex > 0,
+                        onClick = { onSelectPage((safeIndex - 1).coerceAtLeast(0)) },
                         modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
@@ -805,8 +896,8 @@ fun PostScanEditorScreen(
                         modifier = Modifier.padding(horizontal = 8.dp)
                     )
                     IconButton(
-                        enabled = safeIndex < pages.lastIndex,
-                        onClick = { currentIndex = (safeIndex + 1).coerceAtMost(pages.lastIndex) },
+                        enabled = !isSaving && safeIndex < pages.lastIndex,
+                        onClick = { onSelectPage((safeIndex + 1).coerceAtMost(pages.lastIndex)) },
                         modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
@@ -818,6 +909,41 @@ fun PostScanEditorScreen(
                 }
             }
         }
+    }
+
+    if (showDiscardConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirmDialog = false },
+            title = { Text(s.studioDiscardTitle) },
+            text = {
+                Text(
+                    if (session.editingExistingDocId == null) {
+                        s.studioDiscardScanBody
+                    } else {
+                        s.studioDiscardEditBody
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    onClick = {
+                        showDiscardConfirmDialog = false
+                        onConfirmDiscard()
+                    }
+                ) {
+                    Text(s.studioDiscard)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirmDialog = false }) {
+                    Text(s.studioContinueEditing)
+                }
+            }
+        )
     }
 
     if (showRenameDialog) {
@@ -835,7 +961,7 @@ fun PostScanEditorScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    if (renameInput.isNotBlank()) docTitle = renameInput.trim()
+                    if (renameInput.isNotBlank()) onUpdateTitle(renameInput.trim())
                     showRenameDialog = false
                 }) { Text(s.save) }
             },
@@ -850,7 +976,7 @@ fun PostScanEditorScreen(
             onDismiss = { showSignatureDialog = false },
             onSignatureConfirmed = { bmp ->
                 showSignatureDialog = false
-                updateCurrentPage { it.copy(signatureBitmap = bmp) }
+                onApplySignature(safeIndex, bmp)
             }
         )
     }
@@ -860,7 +986,7 @@ fun PostScanEditorScreen(
             onDismiss = { showWatermarkDialog = false },
             onApply = { wm ->
                 showWatermarkDialog = false
-                updateCurrentPage { it.copy(watermarkText = wm) }
+                onUpdatePage(safeIndex) { it.copy(watermarkText = wm) }
             }
         )
     }
@@ -907,7 +1033,7 @@ fun PostScanEditorScreen(
                     onClick = {
                         val existingCount = currentPage?.textOverlays?.size ?: 0
                         val yPos = (0.22f + existingCount * 0.12f).coerceAtMost(0.82f)
-                        updateCurrentPage {
+                        onUpdatePage(safeIndex) {
                             it.copy(
                                 textOverlays = it.textOverlays + TextOverlay(
                                     text = addTextInput.trim(),
@@ -942,7 +1068,7 @@ fun PostScanEditorScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    updateCurrentPage { it.copy(pageTitle = pageTitleInput.trim().ifBlank { null }) }
+                    onUpdatePage(safeIndex) { it.copy(pageTitle = pageTitleInput.trim().ifBlank { null }) }
                     showPageTitleDialog = false
                 }) { Text(s.save) }
             },
@@ -1019,6 +1145,7 @@ private fun StudioToolAction(
     icon: ImageVector,
     label: String,
     selected: Boolean = false,
+    enabled: Boolean = true,
     tint: Color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
     onClick: () -> Unit
 ) {
@@ -1026,16 +1153,21 @@ private fun StudioToolAction(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else Color.Transparent)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Icon(
+            icon,
+            contentDescription = label,
+            tint = if (enabled) tint else tint.copy(alpha = 0.4f),
+            modifier = Modifier.size(22.dp)
+        )
         Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = tint,
+            color = if (enabled) tint else tint.copy(alpha = 0.4f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
